@@ -1,7 +1,7 @@
 // State arrives over a WebSocket; actions go out as POST /api/do/<action>. Building blocks are in kit.js, looking at files in
 // viewer.js, and rules, keys and shortcuts in rules.js.
 
-import { $, KIND, act, ask, button, call, check, chip, count, ext, fileUrl, h, join, newPassphrase, paint, parent, pickFolder, select, set, size, toast, when } from "./kit.js";
+import { $, KIND, act, ask, button, call, check, chip, count, ext, fileUrl, h, join, newPassphrase, paint, parent, pickFolder, select, set, showSecret, size, toast, when } from "./kit.js";
 import { stage, viewOf } from "./viewer.js";
 import { listsTile as playlistsTile, loadLibrary, photosTile, readTile, relatedList, renameMany, savedTile, tagLine } from "./library.js";
 import { bindings, combo, help, keepTile, programsTile, rebuildTile, shortcutsTile, sortTile, storageTile } from "./rules.js";
@@ -51,8 +51,8 @@ function draw() {
     files: () => [filesTile(), previewTile(), movesTile()], trash: () => [trashTile()],
     sources: () => [folderTile(), importTile(), sortTile(S, region)],
     library: () => [photosTile(LIB, region), savedTile(LIB, region), playlistsTile(LIB, region), readTile(LIB, region)],
-    settings: () => [driveTile(), copyTile(), storageTile(S, region), vaultTile(), themeTile(), shortcutsTile(S, region), programsTile(S, region), accountTile()], log: () => [logTile()], health: () => [integrityTile(), spaceTile(), duplicatesTile(), biggestTile()],
-    safety: () => [backupTile(), keepTile(S, region), listsTile(), rebuildTile(S, region), saveTile(), lockTile(), devicesTile()],
+    settings: () => [driveTile(), copyTile(), storageTile(S, region), vaultTile(), themeTile(), shortcutsTile(S, region), programsTile(S, region), accountTile()], log: () => [logTile()], health: () => [trafficTile(), integrityTile(), spaceTile(), duplicatesTile(), biggestTile()],
+    safety: () => [backupTile(), keepTile(S, region), listsTile(), rebuildTile(S, region), saveTile(), lockTile(), devicesTile(), accessTile()],
   }[mode]();
   if (layout !== mode) {
     layout = mode;
@@ -542,9 +542,10 @@ const speed = new Map();
 function movesTile() {
   const T = S.transfers;
   const keep = S.offline_files.busy, back = S.backups.running;
-  return region("moves", [T, S.paused, keep, back], () => h("section.tile", { "aria-label": "Transfers" }, h("div.pad",
+  return region("moves", [T, S.paused, keep, back, S.cast], () => h("section.tile", { "aria-label": "Transfers" }, h("div.pad",
     h("div.row.spread", h("h2", "Transfers"), (S.paused || T.some((t) => t.kind === "up" && t.state === "active")) && button(S.paused ? "Resume uploads" : "Pause uploads", () => act("pause", { on: !S.paused }), "plain")),
     !T.length && !keep && !back && h("p.dim", S.paused ? "Uploads are paused." : "Nothing is moving."),
+    S.cast && h("div.row.spread", h("span", `Playing on ${S.cast.player}`), button("Stop", () => act("cast-stop"), "plain")),
     back && h("p.dim", back.total ? `Backing up ${back.name}: ${back.done.toLocaleString()} of ${count(back.total, "file")}.` : "Looking for files to back up."),
     keep && h("div.move", h("b", `Keeping ${keep.name}`), h("span"), h("div.track", h("i", { "--at": (keep.total ? (keep.done / keep.total) * 100 : 0) + "%" })), h("small", `${size(keep.done)} of ${size(keep.total)}`)),
     T.length > 0 && h("div.moves", T.map((t) => {
@@ -646,7 +647,7 @@ const files = () => S.drive.windows ? "File Explorer" : navigator.platform.start
 
 function driveTile() {
   const d = S.drive, s = S.settings;
-  return region("drive", [d, s.letter, s.label, s.auto_mount, s.start_hidden, auto], () => {
+  return region("drive", [d, s.letter, s.label, s.auto_mount, s.start_hidden, s.send_menu, auto], () => {
     const label = h("input", { value: s.label, maxLength: 32, onchange: (e) => set({ label: e.target.value }) });
     return h("section.tile", h("div.pad", h("h1", d.mounted ? `Mounted at ${d.mounted}` : "Drive"),
       h("p.dim", `Shows your files in ${files()}, so any program can use them.`),
@@ -660,6 +661,7 @@ function driveTile() {
         h("label.field", h("span", "Name"), label),
         !d.windows && h("label.field", h("span", "Folder"), h("input", { value: d.folder, onchange: (e) => set({ mount_dir: e.target.value.trim() || null }) }))),
       check("Mount when VaultMesh starts", null, s.auto_mount, (on) => set({ auto_mount: on })),
+      !navigator.platform.startsWith("Mac") && check(`Add "Send to VaultMesh" to the right-click menu`, `For files in ${files()}. They go to the top folder of the drive.`, s.send_menu, (on) => set({ send_menu: on })),
       check(d.windows ? "Start with Windows" : "Start when I sign in", d.windows ? "Opens quietly in the tray." : "Opens quietly in the background.", auto, async (on) => { const r = await act("autostart", { on }); if (r) auto = r.on; draw(); })));
   });
 }
@@ -738,7 +740,9 @@ function accountTile() {
 }
 
 let health = null;
+let traffic = {};
 async function loadHealth() {
+  fetch("/api/traffic").then((x) => x.json()).then((x) => { traffic = x; draw(); }).catch(() => {});
   const r = await fetch("/api/health");
   if (r.ok) health = await r.json();
   draw();
@@ -774,6 +778,33 @@ function duplicatesTile() {
   });
 }
 
+function trafficTile() {
+  const live = S.speeds.some(([a, b]) => a || b) ? S.speeds : null;
+  return region("traffic", [traffic, live], () => {
+    const svg = (tag, more) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const [k, v] of Object.entries(more)) e.setAttribute(k, v); return e; };
+    const day = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const most = Math.max(1, ...Object.values(traffic).map(([a, b]) => a + b)), start = new Date();
+    start.setDate(start.getDate() - 7 * 25 - ((start.getDay() + 6) % 7));
+    const map = svg("svg", { viewBox: "0 0 338 91", class: "heat", role: "img", "aria-label": "Amount moved on each of the last 180 days" });
+    for (let i = 0, d = new Date(start); d <= new Date(); i++, d.setDate(d.getDate() + 1)) {
+      const [a, b] = traffic[day(d)] || [0, 0], level = a + b ? 0.25 + 0.75 * Math.sqrt((a + b) / most) : 0;
+      const box = svg("rect", { x: Math.floor(i / 7) * 13, y: (i % 7) * 13, width: 11, height: 11, rx: 2, class: level ? "some" : "", "fill-opacity": level || 1 }), tip = svg("title", {});
+      tip.textContent = `${d.toLocaleDateString()}: ${size(a)} up, ${size(b)} down`;
+      box.append(tip);
+      map.append(box);
+    }
+    const line = (k) => { const top = Math.max(1, ...S.speeds.flat()); return S.speeds.map((x, i) => `${(i / (S.speeds.length - 1)) * 340},${60 - (x[k] / top) * 56}`).join(" "); };
+    const sum = Object.values(traffic).reduce((a, x) => [a[0] + x[0], a[1] + x[1]], [0, 0]);
+    let graph = null;
+    if (live) {
+      graph = svg("svg", { viewBox: "0 0 340 62", class: "speed", role: "img", "aria-label": "Speed over the last 90 seconds" });
+      graph.append(svg("polyline", { points: line(0), class: "up" }), svg("polyline", { points: line(1), class: "down" }));
+    }
+    return h("section.tile", h("div.pad", h("h1", "Traffic"), map, h("p.dim", `${size(sum[0])} up and ${size(sum[1])} down on this computer so far. Point at a day to see it.`),
+      graph && [h("h2", "Last 90 seconds"), graph, h("div.row", h("span.up", "Up"), h("span.down", "Down"), h("span.dim", `highest ${size(Math.max(...S.speeds.flat()))}/s`))]));
+  });
+}
+
 function spaceTile() {
   const x = health?.space;
   return region("space", [x], () => {
@@ -793,7 +824,9 @@ function biggestTile() {
 // ---------------------------------------------------------------- safety
 
 let safety = null, devices = null;
+let access = null;
 async function loadSafety() {
+  fetch("/api/audit").then((x) => x.json()).then((x) => { access = x; draw(); }).catch(() => {});
   devices = null;
   const r = await fetch("/api/safety");
   if (r.ok) safety = await r.json();
@@ -806,14 +839,14 @@ function backupTile() {
   const b = S.backups, s = S.settings;
   return region("backup", [b.rows, !!b.running, s.backup_minutes, safety?.usual], () => {
     const have = new Set(b.rows.map((x) => x.from.toLowerCase()));
-    const add = async (folder) => { const o = folder && await act("backup-add", { folder }); if (o) toast(`Copies go to ${o.to}`); };
+    const add = async (folder, git = false) => { const o = folder && await act("backup-add", { folder, git }); if (o) toast(`Copies go to ${o.to}`); };
     return h("section.tile", h("div.pad", h("h1", "Back up folders"),
-      h("p.dim", "New and changed files in these folders are copied to Telegram within a minute or so. Deleting a file on this computer never deletes its copy, and changed files keep their earlier versions for a year."),
+      h("p.dim", "New and changed files in these folders are copied to Telegram within a minute or so. Deleting a file on this computer never deletes its copy, and changed files keep their earlier versions for a year. A disk on USB is copied whenever you plug it in. A Git repository is stored as one file with its history; changes that are not committed are not in it."),
       b.rows.length > 0 && h("div.chats", b.rows.map((x) => h("div.chat", h("span.name", { title: S.settings.privacy ? "" : x.from }, x.from,
-        h("small", { class: x.problem ? "bad" : "" }, x.problem || (x.at ? `${count(x.files, "file")}, last checked ${when(x.at)}` : "Waiting for the first run"))),
+        h("small", { class: x.problem ? "bad" : "" }, x.problem || (x.waiting ? "Waits until this disk is plugged in" : x.git && x.at ? `Whole history, last checked ${when(x.at)}` : x.at ? `${count(x.files, "file")}, last checked ${when(x.at)}` : "Waiting for the first run"))),
         button("Show", () => reveal(x.to), "plain"), button("As it was on a day", () => asOf({ path: x.to, name: x.to.split("/").pop() }), "plain"), button("Stop", () => act("backup-drop", { id: x.id }, "Stopped. The copies stay."), "plain")))),
       h("div.row", (safety?.usual || []).filter((f) => !have.has(f.path.toLowerCase())).map((f) => button(f.name, () => add(f.path))),
-        button("Choose a folder", async () => add(await pickFolder("Folder to back up")), b.rows.length ? "" : "main")),
+        button("Choose a folder", async () => add(await pickFolder("Folder to back up")), b.rows.length ? "" : "main"), button("Git repository", async () => add(await pickFolder("Repository to back up"), true))),
       b.rows.length > 0 && h("div.row", button("Back up now", () => act("backup-now", {}, "Backup started"), "main", { disabled: !!b.running }),
         h("label.field", h("span", "Look at everything"), select([[1, "Every minute"], [15, "Every 15 minutes"], [60, "Every hour"], [360, "Every 6 hours"], [1440, "Once a day"]], s.backup_minutes, (v) => set({ backup_minutes: +v })))),
       h("p.dim", "Folders like node_modules and temporary files are left out. A file named .driveignore can leave out more, with the same rules as .gitignore.")));
@@ -825,13 +858,19 @@ function listsTile() {
   return region("lists", [rows, S.settings.list_backups], () => h("section.tile", h("div.pad", h("h1", "Go back in time"),
     h("p.dim", "A copy of the file list is kept on this computer every day. Going back returns every file and folder to where it was. Files that left Telegram since then cannot come back."),
     !rows ? h("p.dim", "Looking.") : !rows.length ? h("p.dim", "No copy yet. The first one is made a few minutes after starting.")
-      : h("div.chats", rows.map((x) => h("div.chat", h("span.name", new Date(x.at * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })), button("Go back to this", async () => {
+      : h("div.chats", rows.map((x) => h("div.chat", h("span.name", x.label || new Date(x.at * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }), x.label && h("small", new Date(x.at * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }))),
+        x.label && button("Remove", async () => { await act("forget-list", { name: x.name }); await loadSafety(); }, "plain"), button("Go back to this", async () => {
         if (!await ask({ title: "Go back to this list?", text: "Anything added since goes to the trash. The list as it is now is saved first, so you can return to it.", ok: "Go back" })) return;
         const o = await act("restore-list", { name: x.name });
         if (o) toast(`${count(o.restored, "item")} restored${o.missing_count ? `, ${o.missing_count} no longer on Telegram` : ""}`);
         await loadSafety();
       })))),
-    h("div.row", button("Save a copy now", async () => { await act("save-list", {}, "Saved"); await loadSafety(); }),
+    h("div.row", button("Save a copy now", async () => {
+      const got = await ask({ title: "Save the list as it is now", text: "A copy with a name stays until you remove it.", ok: "Save", fields: [{ label: "Name, or leave it empty", value: "" }] });
+      if (!got) return;
+      await act(got[0].trim() ? "name-list" : "save-list", got[0].trim() ? { label: got[0] } : {}, "Saved");
+      await loadSafety();
+    }),
       h("label.field", h("span", "Keep"), select([[0, "None"], [7, "7 copies"], [30, "30 copies"], [90, "90 copies"], [365, "365 copies"]], S.settings.list_backups, (v) => set({ list_backups: +v })))))));
 }
 
@@ -856,7 +895,7 @@ function lockTile() {
       h("div.row", button("Lock now", () => act("vault-lock", {}, "Vault locked"), "main"), button(S.recovery ? "Make a new recovery key" : "Make a recovery key", async () => {
         const got = await ask({ title: "Make a recovery key", text: "It opens the vault if you forget the passphrase.", ok: "Make the key", fields: [{ label: "Vault passphrase", type: "password" }] });
         const o = got && await act("recovery-key", { passphrase: got[0] });
-        if (o) await ask({ title: "Write this down", text: "It is shown only once. Keep it on paper, away from this computer.", ok: "I wrote it down", fields: [{ label: "Recovery key", value: o.key, readOnly: true }] });
+        if (o) showSecret({ title: "Write this down", text: "It is shown only once. Keep it on paper, away from this computer.", ok: "I wrote it down", label: "Recovery key", value: o.key });
       }))])));
 }
 
@@ -868,6 +907,15 @@ function devicesTile() {
         if (!await ask({ title: `Sign out ${d.app}?`, text: "That device will have to sign in to Telegram again.", ok: "Sign out", danger: true })) return;
         if (await act("end-device", { id: d.id }, "Signed out")) await loadSafety();
       }, "plain")))))));
+}
+
+const DID = { open: "Opened", delete: "Deleted files", empty_trash: "Emptied the trash", vault_create: "Vault created", vault_unlock: "Vault opened", vault_lock: "Vault locked", vault_change: "Passphrase changed", vault_recover: "Vault opened with the recovery key",
+  vault_rotate: "Vault key replaced", recovery_key: "Recovery key made", end_device: "Device signed out", restore_list: "Went back in time", rebuild: "Lost files looked for", make_key: "Key for a program made", drop_key: "Key for a program removed", key: "A program with a wrong key",
+  hook: "Notice address changed", save_copy: "Everything saved to a folder", backup_add: "Backup added", backup_drop: "Backup stopped", cast: "Played on another device", merge_duplicates: "Duplicates merged", sign_out: "Signed out", use_provider: "Storage changed", "log-damaged": "The log had been changed from outside" };
+function accessTile() {
+  return region("access", [access, S.settings.privacy], () => h("section.tile", h("div.pad", h("h1", "Who opened what"),
+    h("p.dim", "Kept on this computer. Every line depends on the one before, so a changed or missing line is noticed."),
+    !access?.rows.length ? h("p.dim", "Nothing yet.") : h("div.chats", access.rows.map((x) => h("div.chat", h("span.name", x.action === "open" ? x.name || "A file that is gone" : DID[x.action] || x.action, x.outcome === "refused" && h("small.bad", "Refused")), h("span.dim", when(x.at))))))));
 }
 
 function logTile() {

@@ -37,13 +37,14 @@ class Throttle:
     """Spreads transfers over time. A rate of 0 means no limit."""
 
     def __init__(self) -> None:
-        self.rate = 0
+        self.rate = self.moved = 0
         self._free = 0.0
 
     def set(self, rate: int) -> None:
         self.rate, self._free = rate, 0.0
 
     async def wait(self, n: int) -> None:
+        self.moved += n
         if self.rate:
             now = asyncio.get_running_loop().time()
             start = max(now, self._free)

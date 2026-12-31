@@ -166,10 +166,10 @@ kbd { font: inherit; font-size: 13px; border: 1px solid var(--rail); border-radi
 .swatch { display: flex; height: 22px; border-radius: 2px; overflow: hidden; }
 .swatch i { width: 14px; }
 .chats { max-height: 380px; overflow: auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
-.chat { display: flex; gap: 10px; align-items: center; padding: 5px 4px; }
+.chat { display: flex; flex-wrap: wrap; gap: 0 10px; align-items: center; padding: 5px 4px; }
 .chat .name small { display: block; color: var(--dim); font-size: 14px; overflow: hidden; text-overflow: ellipsis; }
 .chat .name small.bad { color: var(--signal); }
-.chat .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat .name { flex: 1 1 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .log { flex: 1; overflow: auto; padding: 14px 18px; font: 13.5px/1.6 "Cascadia Mono", Consolas, monospace; user-select: text; }
 .log div { display: grid; grid-template-columns: 84px 1fr; gap: 8px; }
 .qr { width: 260px; height: 260px; background: #fff; border-radius: 6px; justify-self: center; display: grid; place-items: center; overflow: hidden; }
@@ -235,3 +235,16 @@ dialog::backdrop { background: #0007; }
 [data-private] .pic img { filter: blur(14px); }
 button.long { overflow: hidden; text-overflow: ellipsis; padding-left: 0; min-width: 0; flex: 1; text-align: left; }
 [hidden] { display: none !important; }
+
+/* traffic and comics */
+.heat, .speed { width: 100%; }
+.heat rect { fill: var(--sea); }
+.heat rect.some { fill: var(--signal); }
+.speed { background: var(--sea); border-radius: 3px; }
+.speed polyline { fill: none; stroke-width: 1.6; }
+.speed .up { stroke: var(--signal); } .speed .down { stroke: var(--videos); }
+span.up, span.down { display: inline-flex; align-items: center; gap: 6px; }
+span.up::before, span.down::before { content: ""; width: 12px; height: 3px; background: var(--signal); }
+span.down::before { background: var(--videos); }
+.comic { display: grid; gap: 6px; justify-items: center; align-content: start; }
+.view .comic img { max-height: none; min-height: 60px; }

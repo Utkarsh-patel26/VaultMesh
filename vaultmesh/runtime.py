@@ -1,8 +1,10 @@
 """Runs the engine and its server on a private event loop thread, so a window toolkit can own the main one."""
 
 import asyncio
+import http.client
 import json
 import threading
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -50,6 +52,24 @@ class Runtime:
 
     def _note(self) -> Path:
         return self.root / "running.json"
+
+
+def send(root: Path, source: Path, path: str) -> dict:
+    """Hand a file to the VaultMesh that already runs with this data folder."""
+    note = json.loads((root / "running.json").read_text("utf-8"))
+    st = source.stat()
+    with open(source, "rb") as f:
+        web = http.client.HTTPConnection("127.0.0.1", note["port"], timeout=24 * 3600)
+        try:
+            web.request("PUT", "/api/file?" + urllib.parse.urlencode({"path": path, "mtime": st.st_mtime}), f,
+                        {"Content-Length": str(st.st_size), "Cookie": f"vaultmesh_{note['port']}={note['ticket']}"})
+            res = web.getresponse()
+            out = json.loads(res.read() or b"{}")
+        finally:
+            web.close()
+    if res.status != 200:
+        raise OSError(out.get("error") or f"The running VaultMesh answered {res.status}.")
+    return out
 
 
 def running(root: Path, action: str = "show") -> bool:

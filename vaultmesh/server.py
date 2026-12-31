@@ -14,18 +14,20 @@ from pathlib import Path
 import segno
 from aiohttp import WSMsgType, web
 
-from . import access, documents, metrics, query, report, retention, sorter, tools
-from .backup import usual_folders
+from . import access, clipboard, comics, documents, metrics, query, report, retention, sorter, tools
+from .backup import suggested
 from .cargo import Locked
 from .carrier import Gone
 from .dav import Dav, send_file, status_of
 from .engine import Cancelled, Engine
 from .manifest import ManifestError, Node, fold, split_ext
+from .notices import AUDITED
 from .reader import StoredFile
 
 WEB = Path(__file__).parent / "web"
 # Shown inside the app. Anything else (HTML, SVG, ...) is only ever downloaded: it could carry scripts.
 INLINE = re.compile(r"^(image/(?!svg)|video/|audio/|text/plain|application/pdf)")
+CLIPBOARD_SECONDS = 60
 CSP = ("default-src 'self'; img-src 'self' data: blob:; media-src 'self'; frame-src 'self'; "
        "connect-src 'self' ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; frame-ancestors 'self'")
 
@@ -88,6 +90,9 @@ class Server:
         app.router.add_get("/api/member", self.member)
         app.router.add_get("/api/film", self.film)
         app.router.add_get("/api/thumb", self.thumb)
+        app.router.add_get("/api/comic", self.comic)
+        app.router.add_get("/api/audit", self.audit)
+        app.router.add_get("/api/traffic", self.traffic)
         app.router.add_get("/api/library", self.library)
         app.router.add_get("/api/related", self.related)
         app.router.add_get("/api/playlist", self.playlist)
@@ -144,6 +149,7 @@ class Server:
         if "Authorization" in request.headers:
             key = access.find(self.e.config["api_keys"], request.headers["Authorization"])
             if key is None:
+                self.e.notices.write("key", "refused")
                 return web.json_response({"error": "That key is not valid."}, status=401)
             if not access.allowed(key, request.method, request.path):
                 return web.json_response({"error": "That key does not allow this."}, status=403)
@@ -217,6 +223,30 @@ class Server:
 
     def _full(self, n: Node) -> dict:
         return self._row(n, self.m.path_of(n))
+
+    async def comic(self, request):
+        """The pages of a comic, or with `name` one of them."""
+        n = self.m.need(request.query.get("path", ""))
+        file = StoredFile(self.e, n, asyncio.get_running_loop(), 1 << 20)
+        try:
+            if "name" not in request.query:
+                return web.json_response({"pages": await asyncio.to_thread(comics.pages, file)})
+            data = await asyncio.to_thread(comics.page, file, request.query["name"])
+        except OSError:
+            raise
+        except Exception:  # noqa: BLE001 - anything may be wrong with a file from outside
+            raise ValueError("This comic cannot be read.") from None
+        return web.Response(body=data, content_type=_type(request.query["name"]).split(";")[0])
+
+    async def audit(self, request):
+        rows = await asyncio.to_thread(self.e.notices.rows)
+        for r in rows:
+            if r["action"] == "open" and (n := self.m.by_id(r["outcome"])):
+                r["name"] = n.name
+        return web.json_response({"rows": rows, "broken": self.e.notices.broken})
+
+    async def traffic(self, request):
+        return web.json_response(self.m.local("traffic", {}))
 
     async def thumb(self, request):
         n = self.m.by_id(request.query.get("id", ""))
@@ -303,10 +333,11 @@ class Server:
         first = request.headers.get("Range", "bytes=0-").startswith("bytes=0-")
         if first and request.method == "GET":
             self.m.opened(n.id)
+            self.e.notices.write("open", n.id)
         return await send_file(request, self.e, n, headers)
 
     async def safety(self, request):
-        return web.json_response({"lists": self.e.history.rows(), "usual": await asyncio.to_thread(usual_folders)})
+        return web.json_response({"lists": self.e.history.rows(), "usual": await asyncio.to_thread(suggested)})
 
     async def watch(self, request):
         """What the player needs besides the film: where it was left, and subtitles lying next to it."""
@@ -404,7 +435,15 @@ class Server:
         fn = getattr(self, "act_" + request.match_info["action"].replace("-", "_"), None)
         if fn is None or request.content_type != "application/json":
             raise web.HTTPNotFound
-        out = await fn(**(await request.json()))
+        name = request.match_info["action"].replace("-", "_")
+        try:
+            out = await fn(**(await request.json()))
+        except Exception:
+            if name in AUDITED:
+                self.e.notices.write(name, "refused")
+            raise
+        if name in AUDITED:
+            self.e.notices.write(name)
         return web.json_response(out if out is not None else {"ok": True})
 
     # account
@@ -579,8 +618,37 @@ class Server:
     async def act_save_copy(self, path, folder):
         self.e.save_copy(path, folder)
 
-    async def act_backup_add(self, folder):
-        return self.e.backups.add(folder)
+    async def act_backup_add(self, folder, git=False):
+        return await self.e.backups.add_found(folder, bool(git))
+
+    async def act_name_list(self, label):
+        return {"name": self.e.history.save(label=label or "Named copy")}
+
+    async def act_forget_list(self, name):
+        self.e.history.forget(name)
+
+    async def act_look_for_lost(self):
+        return await self.e.rebuild(only_look=True)
+
+    async def act_hook(self, id=None, url="", names=False):
+        return self.e.notices.set_hook(id, url, names)
+
+    async def act_clear_clipboard(self, value):
+        """A secret was copied: empty the clipboard in a minute, unless something else is in it by then."""
+        async def later():
+            await asyncio.sleep(CLIPBOARD_SECONDS)
+            await asyncio.to_thread(clipboard.clear, value)
+        self.e.spawn(later(), "Could not empty the clipboard")
+
+    async def act_cast_look(self):
+        return {"players": await self.e.caster.look()}
+
+    async def act_cast(self, index, path):
+        n = self.m.need(path)
+        await self.e.caster.play(int(index), n, _type(n.name).split(";")[0])
+
+    async def act_cast_stop(self):
+        await self.e.caster.stop()
 
     async def act_backup_drop(self, id):
         self.e.backups.drop(id)

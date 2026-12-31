@@ -18,11 +18,12 @@ from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from . import chunks, media, providers, rebuild, retention, sealing, sorter
+from . import chunks, media, power, providers, rebuild, retention, sealing, shellmenu, sorter
 from .backup import Backups
 from .cargo import NO_INTERNET, BlockCache, Cargo, Locked
 from .carrier import MARK, SNAPSHOT, Gone, SignedOut
 from .carrier.local import LocalCarrier
+from .caster import Caster
 from .config import Config
 from .database import Unreadable
 from .drive import Drive
@@ -31,6 +32,7 @@ from .harbor import Harbor
 from .history import History
 from .library import Library
 from .manifest import Manifest, Node, NotFound, WrongKind, content, ref, safe_name, split
+from .notices import Notices
 from .offline import Offline
 from .reader import StoredFile
 from .session import screen_locked
@@ -49,6 +51,7 @@ WATCH_LOCK = 5
 RESEAL_EVERY = 900
 SORT_EVERY = 30
 READ_EVERY = 60
+POWER_EVERY = 240
 FLIGHT_KEPT = 86400          # what arrived of an upload that broke off
 GRACE = 900                  # how long other computers have to say that they use a message too
 
@@ -93,6 +96,9 @@ class Engine:
         self.offline_files = Offline(self, self.config.cache_root / "offline")
         self.history = History(self)
         self.library = Library(self)
+        self.notices = Notices(self)
+        self.caster = Caster(self)
+        self.power: dict = {}
         self.shelf = media.Shelf(self.config.cache_root / "shelf", self._disk_key())
         self.backups = Backups(self)
         self.paused = False          # every upload waits
@@ -199,7 +205,8 @@ class Engine:
             "backups": {"rows": self.backups.rows(), "running": self.backups.running},
             "searches": [{"id": i} | r for i, r in self.manifest.shared_prefix("find:").items()],
             "playlists": [{"id": i, "name": r["name"], "count": len(r["ids"])} for i, r in self.manifest.shared_prefix("play:").items()],
-            "reading": self.library.left,
+            "reading": self.library.left, "speeds": list(self.notices.speeds), "power": self.power, "waits": self.waits(), "cast": self.caster.now,
+            "hooks": c["hooks"],
             "keep_rules": [{"id": i} | r for i, r in self.manifest.shared_prefix("keep:").items()],
             "sort_rules": [{"id": i} | r for i, r in self.manifest.shared_prefix("sort:").items()],
             "api_keys": [{k: v for k, v in key.items() if k != "hash"} for key in c["api_keys"]],
@@ -211,7 +218,8 @@ class Engine:
                                            "write_cache_gb", "read_cache_mb", "trash_days", "import_auto", "import_mode",
                                            "import_minutes", "import_time", "start_hidden", "theme", "privacy", "read_only", "up_limit_kb",
                                            "down_limit_kb", "scrub_mb_day", "lock_minutes", "lock_with_screen",
-                                           "list_backups", "backup_minutes", "part_mb", "share_blocks", "hours_from", "hours_to", "restore_days", "api_port", "shortcuts")}
+                                           "list_backups", "backup_minutes", "part_mb", "share_blocks", "hours_from", "hours_to", "restore_days", "api_port", "shortcuts",
+                                           "read_files", "pause_metered", "pause_battery", "send_menu")}
             | {"cache_dir": str(c.cache_root), "data_dir": str(c.root), "api_id": c["api_id"]},
             "cache_bytes": self.cache.bytes, "log": list(self.lines)[-150:],
         }
@@ -419,7 +427,7 @@ class Engine:
         now = time.monotonic()
         self._due = {"pull": now + PULL_EVERY, "tend": now + 10, "check": now + 300, "sweep": now + 60, "push": now + 2,
                      "scrub": now + 600, "lists": now + 120, "keep": now + 20, "lock": now + WATCH_LOCK,
-                     "reseal": now + 60, "sort": now + SORT_EVERY, "read": now + 20, "resume": now + 5}
+                     "reseal": now + 60, "sort": now + SORT_EVERY, "read": now + 20, "power": now + 3, "day": now + 60, "resume": now + 5}
         if self.offline:
             self._due["pull"] = now + RETRY_OFFLINE
         self.touched = time.monotonic()
@@ -478,6 +486,8 @@ class Engine:
                     await self.exchange()
             except Exception as e:  # noqa: BLE001 - it is saved locally and goes out next time
                 self.fail("The file list will be saved to Telegram next time", e)
+        await self.caster.stop()
+        await self.notices.keep_day()
         await self.cancel_login()
         await self._stop_work(force=True)
         for j in list(self._jobs):
@@ -671,8 +681,25 @@ class Engine:
             self.resealing = None
             self.emit()
 
+    def waits(self) -> str:
+        """Why background transfers do not run now, or nothing."""
+        c, p = self.config, self.power
+        if c["pause_metered"] and p.get("metered"):
+            return "metered"
+        if c["pause_battery"] and p.get("on_battery") and (p.get("level") or 0) < c["pause_battery"]:
+            return "battery"
+        return "" if self._in_time() else "hours"
+
     def in_hours(self) -> bool:
         """Whether background transfers may run now."""
+        return not self.waits()
+
+    async def _feel(self) -> None:
+        was, self.power = self.power, await asyncio.to_thread(power.status)
+        if was != self.power:
+            self.emit()
+
+    def _in_time(self) -> bool:
         a, b, now = self.config["hours_from"], self.config["hours_to"], time.strftime("%H:%M")
         return not a or not b or a == b or (a <= now < b if a < b else now >= a or now < b)
 
@@ -760,7 +787,7 @@ class Engine:
         self.emit()
         return behind
 
-    async def rebuild(self) -> dict:
+    async def rebuild(self, only_look: bool = False) -> dict:
         """Put the list together again from the messages themselves. Only adds files; existing ones stay as they are."""
         self._check_writable()
         if self.offline:
@@ -769,7 +796,9 @@ class Engine:
         async with self._exchange, self._chores_lock:
             for msg in await self.carrier.snapshots(self.manifest.local("snapshot", 0)):  # unreadable, or we would have it
                 self.manifest.set_local("snapshot", msg)
-            known, found, skipped = self.manifest.every_ref(), 0, 0
+            if not only_look and self.manifest.files():
+                self.history.save(always=True)
+            known, found, skipped, lost = self.manifest.every_ref(), 0, 0, []
             chats = ["hold", *(c.chat for c in await self.carrier.chats() if c.kind == "channel" and c.mine and c.private)]
             for chat in chats:
                 async for path, size, parts, mtime in rebuild.files(self.cargo, chat, masters, known):
@@ -777,12 +806,17 @@ class Engine:
                     if len(await self.carrier.exists(chat, list(ids))) < len(ids):
                         skipped += 1
                         continue
+                    if only_look:
+                        lost.append({"path": path, "size": size})
+                        continue
                     folder, _, name = ("/" + "/".join(split(path))).rpartition("/")
                     if (n := self.manifest.find(f"{folder}/{name}")) and (n.is_dir or not n.id.startswith("r-")):
                         name = self.manifest.free_name(self.manifest.mkdirs(folder).id, name)
                     self.manifest.mkdirs(folder)
                     self.manifest.put(f"{folder}/{name}", size, parts, mtime, f"r-{uuid.uuid4().hex}")
                     found += 1
+        if only_look:
+            return {"lost": lost[:500], "count": len(lost), "bytes": sum(x["size"] for x in lost), "incomplete": skipped}
         self._reindex()
         self.log(f"{found} file(s) were found again on Telegram." + (f" {skipped} were incomplete." if skipped else ""))
         return {"found": found, "incomplete": skipped}
@@ -841,11 +875,13 @@ class Engine:
                 "reseal": (self.reseal, RESEAL_EVERY, "Could not seal files with the new key"),
                 "lists": (self.history.tend, LISTS_EVERY, "Could not save a copy of the file list"),
                 "read": (self.library.tend, READ_EVERY, "Could not read files for search"),
+                "power": (self._feel, POWER_EVERY, "Could not ask for the battery"),
+                "day": (self.notices.keep_day, 60, "Could not note the traffic"),
                 "sort": (self._sort, SORT_EVERY, "Could not sort files"),
                 "keep": (self.offline_files.tend, OFFLINE_EVERY, "Could not keep files on this computer"),
                 "resume": (self._resume_copy, 0, "Could not continue saving files"),
                 "lock": (self._watch_lock, WATCH_LOCK, "Could not lock the vault")}
-        apart = {"read", "keep", "lock", "lists", "reseal"}  # may take long, or must not wait for something that does
+        apart = {"read", "power", "keep", "lock", "lists", "reseal"}  # may take long, or must not wait for something that does
         while True:
             await asyncio.sleep(1)
             now = time.monotonic()
@@ -878,7 +914,9 @@ class Engine:
                 except Exception as e:  # noqa: BLE001
                     self.fail(what, e)
                     self._due[name] = time.monotonic() + max(every, 60)
+            self.notices.tick()
             self.backups.watch()
+            await self.backups.notice_sticks()
             if self.backups.due() and self.in_hours() and not (self.offline or self._needs_attention() or self.config["read_only"]):
                 self.spawn(self.backups.run(), "Backup failed")
             if self.config["import_auto"] and not self.locked and not self.offline and self.harbor.sources() and time.time() >= self.next_import():
@@ -1039,6 +1077,7 @@ class Engine:
         except Exception as e:
             t.state, t.error = "failed", str(e) or type(e).__name__
             self.fail(f"Upload failed for {path}", e)
+            self.notices.tell("upload", ok=False, path=path)
             raise
         size = sum(p["n"] for p in parts)
         try:
@@ -1051,6 +1090,8 @@ class Engine:
         self._settle(t.id, keep=False)
         self.cargo.index.add(parts)
         self._inspect(node, path, bytes(head), replaced=there is not None and node.id == there.id)
+        if not background:
+            self.notices.tell("upload", bytes=size, ok=True, path=path, name=node.name)
         secs = max(time.time() - t.started, 0.01)
         self.log(f"Stored {path} ({size / 1048576:.1f} MB, {size / 1048576 / secs:.1f} MB/s).")
         return node
@@ -1347,7 +1388,7 @@ class Engine:
 
     async def configure(self, values: dict) -> None:
         checks = {
-            "folder_channels": bool, "read_files": bool, "auto_mount": bool, "import_auto": bool, "start_hidden": bool, "privacy": bool,
+            "folder_channels": bool, "read_files": bool, "pause_metered": bool, "pause_battery": lambda v: min(100, max(0, int(v))), "send_menu": bool, "auto_mount": bool, "import_auto": bool, "start_hidden": bool, "privacy": bool,
             "read_only": bool, "up_limit_kb": lambda v: min(1 << 20, max(0, int(v))),
             "down_limit_kb": lambda v: min(1 << 20, max(0, int(v))), "scrub_mb_day": lambda v: min(102400, max(0, int(v))),
             "label": lambda v: safe_name(str(v), "Personal Storage")[:32],
@@ -1381,6 +1422,8 @@ class Engine:
             if self.cargo:
                 self.cargo.cache = self.cache
             self.shelf = media.Shelf(self.config.cache_root / "shelf", self._disk_key())
+        if "send_menu" in clean:
+            await asyncio.to_thread(shellmenu.configure, clean["send_menu"])
         if "read_files" in clean:
             if not clean["read_files"]:
                 self.library.clear()

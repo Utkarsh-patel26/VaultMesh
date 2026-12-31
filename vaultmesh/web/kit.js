@@ -107,6 +107,20 @@ export function ask({ title, text, fields = [], ok = "OK", danger = false }) {
   });
 }
 
+/** A secret shown once. Copying it empties the clipboard again after a minute, unless something else was copied since. */
+export function showSecret({ title, text, label, value, ok = "Done" }) {
+  const d = $("#ask"), field = h("input", { value, readOnly: true, "aria-label": label });
+  const copy = button("Copy", async () => {
+    try { await navigator.clipboard.writeText(value); } catch { field.select(); document.execCommand("copy"); }
+    toast("Copied. The clipboard is emptied in a minute.");
+    call("clear-clipboard", { value }).catch(() => {});
+  });
+  d.onclose = () => { if (!d.open) d.replaceChildren(); };
+  d.replaceChildren(h("div.pad", h("h2", title), h("p.dim", text), h("label.field", h("span", label), field), h("div.row", button(ok, () => d.close(), "main"), copy)));
+  if (!d.open) d.showModal();
+  field.select();
+}
+
 /** Where a tile is chosen from fixed values. */
 export function select(options, value, change) {
   return h("select", { onchange: (e) => change(e.target.value) }, options.map(([v, l]) => h("option", { value: v, selected: String(v) === String(value) }, l)));

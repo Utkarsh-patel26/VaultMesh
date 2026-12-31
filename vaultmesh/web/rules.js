@@ -1,6 +1,6 @@
 // Rules that run by themselves, keys for other programs, and shortcuts.
 
-import { $, act, ask, button, check, count, h, select, set, toast, when } from "./kit.js";
+import { $, act, ask, button, check, count, h, select, set, showSecret, size, toast, when } from "./kit.js";
 
 const DAYS = [[0, "Not at all"], [1, "1 day"], [7, "7 days"], [30, "30 days"], [90, "90 days"], [365, "1 year"], [36500, "For good"]];
 const days = (n) => (DAYS.find(([v]) => v === n)?.[1] || count(n, "day")).toLowerCase();
@@ -55,7 +55,15 @@ export function rebuildTile(S, region) {
   return region("rebuild", [S.sync.error], () => h("section.tile", h("div.pad", h("h1", "Find lost files"),
     S.sync.error && h("p.bad", S.sync.error),
     h("p.dim", "If the file list is damaged or empty, this reads every message on Telegram and lists the files again. Files that are listed already stay as they are. Names given after the upload are lost, and files you deleted may return while their messages exist."),
-    h("div.row", button("Look through the messages", async () => {
+    h("div.row", button("Only look", async () => {
+      const o = await act("look-for-lost");
+      if (!o) return;
+      if (!o.count) return toast("Every stored file is listed already");
+      if (await ask({ title: `${count(o.count, "file")} on Telegram ${o.count === 1 ? "is" : "are"} in no list`, text: `${size(o.bytes)}: ${o.lost.slice(0, 12).map((x) => x.path).join(", ")}${o.count > 12 ? " and more" : ""}. List them again, then keep or delete them as usual.`, ok: "List them" })) {
+        const r = await act("rebuild");
+        if (r) toast(`${count(r.found, "file")} found`);
+      }
+    }), button("Look through the messages", async () => {
       if (!await ask({ title: "Look through all messages?", text: "This can take several minutes. Nothing is deleted.", ok: "Start" })) return;
       const o = await act("rebuild");
       if (o) toast(o.found ? `${count(o.found, "file")} found` : "Every stored file is listed already");
@@ -64,17 +72,20 @@ export function rebuildTile(S, region) {
 
 export function storageTile(S, region) {
   const s = S.settings, time = (key) => h("input", { type: "time", value: s[key], onchange: (e) => set({ [key]: e.target.value }) });
-  return region("storage", [s.part_mb, s.share_blocks, s.hours_from, s.hours_to], () => h("section.tile", h("div.pad", h("h1", "Storage"),
+  return region("storage", [s.part_mb, s.share_blocks, s.hours_from, s.hours_to, s.pause_metered, s.pause_battery, S.waits], () => h("section.tile", h("div.pad", h("h1", "Storage"),
     check("Store equal pieces once", "Changing a large file sends only what changed, and copies of a file take no space. Sealed files are also compressed.", s.share_blocks, (on) => set({ share_blocks: on })),
     field("Largest message", select([...new Set([64, 256, 512, 1024, 1900, s.part_mb])].sort((a, b) => a - b).map((v) => [v, v < 1024 ? `${v} MB` : `${(v / 1024).toFixed(1)} GB`]), s.part_mb, (v) => set({ part_mb: +v }))),
     h("p.dim", "An upload that breaks off continues after the last complete message, so smaller ones lose less. Files larger than this do not open in the Telegram app itself."),
     h("div.row", field("Background transfers from", time("hours_from")), field("until", time("hours_to"))),
     h("p.dim", s.hours_from && s.hours_to ? "Backups, kept files, checks and sealing again wait for these hours. What you copy yourself always runs."
-      : "Backups, kept files and checks run at any time. Fill in both times to limit them, for example to the night."))));
+      : "Backups, kept files and checks run at any time. Fill in both times to limit them, for example to the night."),
+    check("Also wait on mobile hotspots", "And on any connection this system calls metered.", s.pause_metered, (on) => set({ pause_metered: on })),
+    field("On battery, wait below", select([[0, "Never wait"], [20, "20%"], [50, "50%"], [100, "Always wait on battery"]], s.pause_battery, (v) => set({ pause_battery: +v }))),
+    S.waits && h("p", { metered: "Waiting now: this connection is metered.", battery: "Waiting now: the battery is low.", hours: "Waiting now for the chosen hours." }[S.waits]))));
 }
 
 export function programsTile(S, region) {
-  return region("programs", [S.api_keys, S.settings.api_port], () => h("section.tile", h("div.pad", h("h1", "Other programs"),
+  return region("programs", [S.api_keys, S.settings.api_port, S.hooks], () => h("section.tile", h("div.pad", h("h1", "Other programs"),
     h("p.dim", "Programs on this computer can use your files through a local address with a key. It cannot be reached from the network. The guide is docs/API.md."),
     S.api_keys.length > 0 && h("div.chats", S.api_keys.map((k) => h("div.chat", h("span.name", k.name, h("small", `${k.write ? "Can change files" : "Can only read"}, made ${when(k.at)}`)),
       button("Remove", () => act("drop-key", { id: k.id }, "The key no longer works"), "plain")))),
@@ -83,7 +94,19 @@ export function programsTile(S, region) {
       let write = false;
       form("Make a key", "The key is shown once.", "Make the key", [field("Name", name), check("May change files", "Without this it can only read.", false, (on) => { write = on; })], async () => {
         const o = await act("make-key", { name: name.value, write });
-        if (o) setTimeout(() => ask({ title: "Copy this key now", text: `It is not shown again. The address is ${location.origin}.`, ok: "Done", fields: [{ label: "Key", value: o.key, readOnly: true }] }));
+        if (o) setTimeout(() => showSecret({ title: "Copy this key now", text: `It is not shown again. The address is ${location.origin}.`, label: "Key", value: o.key }), 50);
+        return o;
+      });
+    })),
+    h("h2", "Tell another program"),
+    h("p.dim", "Sends a short signed notice to an address when an upload ends. File names are left out unless you allow them."),
+    S.hooks.length > 0 && h("div.chats", S.hooks.map((k) => h("div.chat", h("span.name", k.url, k.names && h("small", "with file names")), button("Remove", () => act("hook", { id: k.id }), "plain")))),
+    h("div.row", button("Add an address", () => {
+      const url = input("", { placeholder: "https://" });
+      let names = false;
+      form("Add an address", "Use https, or http to 127.0.0.1.", "Add it", [field("Address", url), check("Include file names", null, false, (on) => { names = on; })], async () => {
+        const o = await act("hook", { url: url.value, names });
+        if (o) setTimeout(() => showSecret({ title: "Check notices with this secret", text: "Each notice carries X-VaultMesh-Signature: sha256= and the HMAC of its body.", label: "Secret", value: o.secret }), 50);
         return o;
       });
     })),

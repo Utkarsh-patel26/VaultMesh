@@ -157,8 +157,16 @@ def main(argv=None) -> int:
             print(tools.fuse_help() or "WinFsp is still needed for the drive letter: winget install WinFsp.WinFsp")
         return 0
 
-    from .runtime import Runtime, running
+    from .runtime import Runtime, running, send
     if running(args.data, "show" if not args.command else "autostart"):
+        if args.command == "put":
+            try:
+                send(args.data, args.source, args.path)
+                print(f"Stored {args.path}")
+                return 0
+            except (OSError, ValueError, KeyError) as e:
+                print(e, file=sys.stderr)
+                return 1
         if args.command:
             print("VaultMesh is already running with this data folder. Quit it first.", file=sys.stderr)
             return 1

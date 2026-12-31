@@ -1,0 +1,33 @@
+{
+  "name": "vaultmesh-local",
+  "displayName": "VaultMesh",
+  "description": "Browse and edit files in your local VaultMesh drive",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "main": "./extension.js",
+  "extensionKind": [
+    "ui"
+  ],
+  "activationEvents": [
+    "onFileSystem:vaultmesh"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "vaultmesh.connect",
+        "title": "VaultMesh: Connect"
+      },
+      {
+        "command": "vaultmesh.browse",
+        "title": "VaultMesh: Browse files"
+      },
+      {
+        "command": "vaultmesh.disconnect",
+        "title": "VaultMesh: Forget connection"
+      }
+    ]
+  }
+}

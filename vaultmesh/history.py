@@ -32,8 +32,9 @@ class History:
         return self.e.config.root / "lists"
 
     def rows(self) -> list[dict]:
+        names = self.m.local("list_names", {})
         files = [f for f in self.folder.glob("*.stow") if NAME.match(f.name)] if self.folder.exists() else []
-        return [{"name": f.name, "at": time.mktime(time.strptime(f.stem, "%Y-%m-%d %H%M%S")), "size": f.stat().st_size}
+        return [{"name": f.name, "at": time.mktime(time.strptime(f.stem, "%Y-%m-%d %H%M%S")), "size": f.stat().st_size, "label": names.get(f.name, "")}
                 for f in sorted(files, reverse=True)]
 
     async def tend(self) -> None:
@@ -41,10 +42,11 @@ class History:
         if not self.e.locked and self.e.config["list_backups"] and (not rows or time.time() - rows[0]["at"] >= EVERY):
             self.save()
 
-    def save(self, always: bool = False) -> str | None:
-        """Sealed when there is a vault, like the copy on Telegram. Skipped when nothing changed since the last one."""
+    def save(self, always: bool = False, label: str = "") -> str | None:
+        """Sealed when there is a vault, like the copy on Telegram. Skipped when nothing changed since the last one. A copy with a
+        name stays until its name is taken away."""
         mark = hashlib.sha256(json.dumps(self.m.export()["nodes"]).encode()).hexdigest()
-        if not always and mark == self.m.local("list_mark") and self.rows():
+        if not (always or label) and mark == self.m.local("list_mark") and self.rows():
             return None
         self.folder.mkdir(exist_ok=True)
         at = time.time()
@@ -54,9 +56,17 @@ class History:
         tmp.write_bytes(self.e._pack())
         tmp.replace(f)
         self.m.set_local("list_mark", mark)
-        for old in self.rows()[max(1, self.e.config["list_backups"]):]:
+        if label:
+            self.m.set_local("list_names", self.m.local("list_names", {}) | {f.name: " ".join(label.split())[:60]})
+        for old in [r for r in self.rows() if not r["label"]][max(1, self.e.config["list_backups"]):]:
             (self.folder / old["name"]).unlink(missing_ok=True)
         return f.name
+
+    def forget(self, name: str) -> None:
+        if not NAME.match(name):
+            raise ValueError("There is no such copy.")
+        (self.folder / name).unlink(missing_ok=True)
+        self.m.set_local("list_names", {k: v for k, v in self.m.local("list_names", {}).items() if k != name})
 
     async def restore(self, name: str) -> dict:
         self.e._check_writable()

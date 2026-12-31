@@ -461,3 +461,35 @@ async def test_library(page):
     await page.keyboard.press("6")
     await page.wait_for_selector("h1 >> text=Space")
     await page.wait_for_selector("text=Stored on Telegram")
+
+
+async def test_outside_things(page, tmp_path):
+    import zipfile
+    e = page.engine
+    f = io.BytesIO()
+    with zipfile.ZipFile(f, "w") as z:
+        for n in ("10.png", "9.png"):
+            z.writestr(n, await png(3))
+    await e.receive("/story.cbz", stream(f.getvalue()), len(f.getvalue()))
+    await page.click(".item >> text=story.cbz")
+    await holds(page, "document.querySelector('.comic img')?.naturalWidth === 480")
+    assert await page.evaluate("[...document.querySelectorAll('.comic img')].map((i) => i.src.split('name=')[1])") == ["9.png", "10.png"]
+    await page.keyboard.press("6")
+    await page.wait_for_selector("h1 >> text=Traffic")
+    assert await page.locator(".heat rect").count() > 170
+    await shot(page, "traffic")
+    await page.keyboard.press("7")
+    await page.click("text=Save a copy now")
+    await page.fill("dialog input", "Before cleaning")
+    await page.click("dialog button.main")
+    await page.wait_for_selector(".chat >> text=Before cleaning")
+    await page.wait_for_selector("h1 >> text=Who opened what")
+    await shot(page, "safety-new")
+    await page.keyboard.press("4")
+    await page.click("text=Add an address")
+    await page.fill("dialog input", "https://example.com/notice")
+    await page.click("dialog button.main")
+    await page.wait_for_selector("dialog >> text=Check notices with this secret")
+    await page.click("dialog button.main")
+    await page.wait_for_selector(".chat >> text=example.com/notice")
+    await shot(page, "settings-outside")

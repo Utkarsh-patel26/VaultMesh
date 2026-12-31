@@ -20,6 +20,7 @@ LANES = 16                      # extra connections for uploading: one carries o
 PARALLEL_UPLOADS = LANES * 2    # more in flight on one connection makes it slower, not faster
 LANE_IDLE = 60
 PARALLEL_DOWNLOADS = 8
+LEAST_WIDTH, WIDEN_EVERY = 2, 15   # after trouble, one more piece at once every so many seconds
 MAX_FLOOD_WAIT = 3 * 3600
 LOCATION_TTL = 30 * 60
 ABOUT = "Files stored by VaultMesh. Deleting messages here deletes files. "
@@ -76,9 +77,22 @@ class TelegramCarrier:
         self._lane_locks = [asyncio.Lock() for _ in range(LANES)]
         self._uploading = 0
         self._lane_timer: asyncio.TimerHandle | None = None
+        self.width, self._widen_at = PARALLEL_UPLOADS, 0.0
         self._closing: asyncio.Task | None = None
 
     # ------------------------------------------------------------ calls that survive bad weather
+
+    def _narrow(self) -> None:
+        """Telegram or the network pushes back: fewer pieces at once for a while. One narrowing per burst of errors."""
+        now = time.monotonic()
+        if now >= self._widen_at - WIDEN_EVERY + 2:
+            self.width = max(LEAST_WIDTH, self.width // 2)
+        self._widen_at = now + WIDEN_EVERY
+
+    def _widen(self) -> None:
+        if self.width < PARALLEL_UPLOADS and time.monotonic() >= self._widen_at:
+            self.width += 1
+            self._widen_at = time.monotonic() + WIDEN_EVERY
 
     async def _call(self, make, tries: int = 4):
         """Run make() again after flood waits and network hiccups."""
@@ -89,6 +103,7 @@ class TelegramCarrier:
             try:
                 return await make()
             except errors.FloodWaitError as e:
+                self._narrow()
                 waited += e.seconds
                 if waited > MAX_FLOOD_WAIT:
                     raise OSError(f"Telegram asks to wait {e.seconds // 60} more minutes. Try again later.") from e
@@ -97,6 +112,7 @@ class TelegramCarrier:
             except DEAD_SESSION as e:
                 raise SignedOut("Telegram ended this session.") from e
             except HICCUPS:
+                self._narrow()
                 attempt += 1
                 if attempt >= tries:
                     raise
@@ -315,6 +331,7 @@ class TelegramCarrier:
                        else functions.upload.SaveFilePartRequest(file_id, i, data))
             await self._call(lambda: self._send_piece(i, request), tries=8)
             sent += len(data)
+            self._widen()
             if progress:
                 progress(sent)
 
@@ -342,7 +359,7 @@ class TelegramCarrier:
                     total = count + 1
                 flying.add(asyncio.create_task(send(count, data, total)))
                 count += 1
-                await land(PARALLEL_UPLOADS - 1)
+                await land(self.width - 1)
             await land(0)
         finally:
             for t in flying:

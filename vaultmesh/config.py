@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import secrets
 
-SECRET = {"api_hash", "session", "master_key", "disk_key"}
+SECRET = {"api_hash", "session", "master_key", "disk_key", "hook_secret"}
 DEFAULTS = {
     "api_id": None, "api_hash": None, "session": None, "master_key": None, "disk_key": None,
     "device": None, "account": None, "hold": None,
@@ -21,6 +21,7 @@ DEFAULTS = {
     "lock_minutes": 0, "lock_with_screen": False, "list_backups": 30, "backups": [], "backup_minutes": 15,
     "part_mb": 512, "share_blocks": True, "hours_from": "", "hours_to": "",
     "restore_days": 0, "api_keys": [], "api_port": 0, "shortcuts": {}, "provider": None, "read_files": False,
+    "pause_metered": True, "pause_battery": 20, "hooks": [], "hook_secret": None, "audit_head": "", "send_menu": False,
 }
 
 

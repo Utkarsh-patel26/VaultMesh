@@ -3,7 +3,7 @@
 import { $, KIND, act, button, call, count, ext, fileUrl, h, select, size, toast } from "./kit.js";
 
 const TEXT = new Set("txt log json ini py js ts css xml yml yaml toml sh bat ps1 c h cpp java go rs sql srt vtt html".split(" "));
-const DOCS = new Set("docx xlsx pptx epub csv zip cbz tar tgz gz".split(" "));
+const DOCS = new Set("docx xlsx pptx epub csv zip tar tgz gz".split(" "));
 const clock = (t) => new Date(t * 1000).toISOString().slice(t < 3600 ? 14 : 11, 19);
 const none = (text) => h("p.dim", text);
 
@@ -12,6 +12,7 @@ export function viewOf(r, S, big = false) {
   let el;
   if (kind === "photos" && e !== "svg") el = h("img", { src: url, alt: r.name });
   else if (kind === "videos" || kind === "music") return player(r, url, S, big);
+  else if (e === "cbz" || e === "cbt") return comic(r);
   else if (e === "pdf") el = h("iframe", { src: url, title: r.name });
   else if (r.size && e === "md") return text(url, markdown);
   else if (r.size && TEXT.has(e)) return text(url, (t) => h("pre", t));
@@ -60,6 +61,29 @@ function markdown(source) {
   return box;
 }
 
+function comic(r) {
+  const box = h("div.doc.comic", { tabIndex: 0 }, none("Loading.")), path = encodeURIComponent(r.path);
+  fetch(`/api/comic?path=${path}`).then(async (x) => { const o = await x.json(); if (!x.ok) throw new Error(o.error); return o.pages; }).then((pages) => {
+    box.replaceChildren(...pages.map((p, i) => h("img", { src: `/api/comic?path=${path}&name=${encodeURIComponent(p)}`, alt: `Page ${i + 1} of ${pages.length}`, loading: "lazy" })));
+    if (!pages.length) box.append(none("There are no pages in it."));
+  }).catch((e) => box.replaceChildren(none(e.message)));
+  return box;
+}
+
+/** Choose a television or speaker on the local network. */
+async function castTo(r) {
+  toast("Looking for players.");
+  const o = await act("cast-look");
+  if (!o) return;
+  if (!o.players.length) return toast("No player answered. Switch the television on, and use the same network.", true);
+  const d = $("#ask");
+  d.onclose = null;
+  d.replaceChildren(h("div.pad", h("h2", "Play on"), h("p.dim", "While it plays, that device can fetch this one file from this computer over your network. Windows may ask whether to allow it."),
+    h("div.chats", o.players.map((name, i) => h("div.chat", h("span.name", name), button("Play", async () => { if (await act("cast", { index: i, path: r.path }, `Playing on ${name}`)) d.close(); }, "plain")))),
+    h("div.row", button("Cancel", () => d.close(), "plain"))));
+  d.showModal();
+}
+
 function doc(r) {
   const box = h("div.doc", none("Loading."));
   fetch(`/api/document?path=${encodeURIComponent(r.path)}`).then(async (x) => { const o = await x.json(); if (!x.ok) throw new Error(o.error); return o; }).then((o) => {
@@ -86,6 +110,7 @@ export function player(r, url, S, big = false, ended = null) {
   const v = h(film ? "video" : "audio", { src: url, controls: true, preload: "metadata", autoplay: big });
   const extra = h("div.row", h("label.field", h("span", "Speed"), select([0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((x) => [x, `${x}x`]), 1, (x) => { v.playbackRate = +x; })),
     film && document.pictureInPictureEnabled && button("Small window", () => v.requestPictureInPicture().catch((e) => toast(e.message, true))));
+  extra.append(button("Play on a TV", () => castTo(r)));
   const facts = h("p.dim"), box = h("div.player", v, extra, big && facts);
   const note = () => { if (v.duration > 300 && v.currentTime > 5) call("watched", { path: r.path, at: v.currentTime > v.duration * 0.95 ? 0 : v.currentTime, share: true }).catch(() => {}); };
   v.onpause = note;
