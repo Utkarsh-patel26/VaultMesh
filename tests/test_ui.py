@@ -75,6 +75,7 @@ async def shot(page, name):
 async def test_files(page, tmp_path):
     e = page.engine
     await page.wait_for_selector(".item >> text=notes.md")
+    await page.wait_for_selector(".box")  # drawn one frame after the list
     assert await page.locator(".box").count() == 12
     await page.click(".item >> text=Ridge at dawn.png")
     await holds(page, "document.querySelector('.view img')?.naturalWidth === 480")
@@ -186,6 +187,36 @@ async def test_sign_in_screens(page):
         e.emit()
         await page.wait_for_selector(f"h1 >> text={text}")
     e.status = "ready"
+
+
+async def test_health_versions_and_hold(page):
+    e = page.engine
+    for text in (b"first draft", b"second draft"):
+        await e.receive("/plan.txt", stream(text), len(text))
+    await page.click(".item >> text=plan.txt")
+    await page.click("text=Bring back")
+    await page.wait_for_selector(".view pre >> text=first draft")
+    same = random.Random(9).randbytes(300_000)
+    for name in ("/one.bin", "/Trips/two.bin"):
+        await e.receive(name, stream(same), len(same))
+    await e.receive("/.env", stream(b"KEY=1"), 5)
+    await page.wait_for_selector(".notice >> text=.env looks like")
+    await page.keyboard.press("6")
+    await page.wait_for_selector("text=is stored more than once")
+    await shot(page, "health")
+    await page.click("text=Merge duplicates")
+    await page.wait_for_selector("text=No file is stored twice")
+    await page.click("text=Dismiss")
+    e.manifest.set_local("frozen", [{"at": 0, "id": "x", "was": "/x", "version": None}])
+    e.emit()
+    await page.wait_for_selector("text=Changes are on hold")
+    await shot(page, "hold")
+    await page.click("text=It was me, continue")
+    await page.wait_for_selector("text=Changes are on hold", state="detached")
+    await page.keyboard.press("1")
+    await page.keyboard.press("p")
+    await page.wait_for_selector("body[data-private]")
+    await shot(page, "private")
 
 
 async def test_small_window(page):

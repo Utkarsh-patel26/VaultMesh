@@ -17,6 +17,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import query
 from .clock import Clock
 
 ROOT = "root"
@@ -225,8 +226,36 @@ class Manifest:
         return self._query("dead=0 AND kind='f'")
 
     def search(self, text: str, limit: int = 200) -> list[Node]:
-        q = fold(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        return self._query("dead=0 AND fold LIKE ? ESCAPE '\\' ORDER BY mtime DESC LIMIT ?", f"%{q}%", limit)
+        """Newest first. See query.py for the filters."""
+        words, tests = query.parse(text)
+        q = fold(words).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        found = self._query("dead=0 AND fold LIKE ? ESCAPE '\\' ORDER BY mtime DESC LIMIT ?", f"%{q}%", -1 if tests else limit)
+        if tests:
+            found = [n for n in found for p in (self.path_of(n),) if all(t(n, p) for t in tests)]
+        return found[:limit]
+
+    def biggest(self, limit: int = 50) -> list[Node]:
+        return self._query("dead=0 AND kind='f' ORDER BY size DESC LIMIT ?", limit)
+
+    def duplicates(self) -> list[list[Node]]:
+        """Files with equal contents stored more than once, most wasteful first. Copies that already share
+        their stored bytes count as one; files stored before fingerprints existed cannot be compared."""
+        groups: dict[tuple, dict[tuple, Node]] = defaultdict(dict)
+        for n in self._query("dead=0 AND kind='f' AND parts<>'[]' ORDER BY ctime, id"):
+            if all("h" in p for p in n.parts):
+                groups[tuple((p["h"], p["n"]) for p in n.parts)].setdefault(tuple(ref(p) for p in n.parts), n)
+        out = [list(g.values()) for g in groups.values() if len(g) > 1]
+        return sorted(out, key=lambda g: -g[0].size * (len(g) - 1))
+
+    def share_parts(self, keep: Node, other: Node) -> list[dict]:
+        """Point every file stored as `other` at `keep`'s bytes. Returns parts nothing needs any more."""
+        was = [ref(p) for p in other.parts]
+        with self._tx():
+            for n in self._query("purged=0 AND kind='f' AND size=?", other.size):
+                if [ref(p) for p in n.parts] == was:
+                    n.parts = keep.parts
+                    self._write(n)
+        return self.unused(other.parts)
 
     def stats(self) -> dict:
         if self._stats is None:
@@ -290,7 +319,7 @@ class Manifest:
         with self._tx():
             if old:
                 if old.parts and old.parts != parts:
-                    prev = uuid.uuid4().hex
+                    prev = f"{old.id}.{uuid.uuid4().hex[:12]}"  # the id says whose version it is
                     self._write(Node(prev, old.parent, old.name, "f", old.size, old.parts, old.mtime, old.ctime,
                                      dead=now, batch=prev))
                 old.size, old.parts, old.mtime = size, parts, mtime or now
@@ -391,6 +420,24 @@ class Manifest:
 
     def trash(self) -> list[Node]:
         return self._query("dead>0 AND purged=0 AND batch=id ORDER BY dead DESC LIMIT 1000")
+
+    def versions(self, node_id: str) -> list[Node]:
+        """Earlier contents of a file, newest first. They live in the trash and expire with it."""
+        head = node_id + "."
+        return self._query("dead>0 AND purged=0 AND substr(id,1,?)=? AND instr(substr(id,?),'.')=0 ORDER BY dead DESC, stamp DESC",
+                           len(head), head, len(head) + 1)
+
+    def revert(self, node_id: str, version_id: str) -> Node:
+        """Bring an earlier version back. The current contents become a version themselves."""
+        old = next((v for v in self.versions(node_id) if v.id == version_id), None)
+        n = self.by_id(node_id)
+        if old is None or n is None or n.dead:
+            raise NotFound("That version is no longer available.")
+        with self._tx():
+            back = self.put(self.path_of(n), old.size, old.parts, old.mtime)
+            old.purged = 1  # its bytes are in use again, so the trash must not offer them twice
+            self._write(old)
+        return back
 
     def restore(self, node_id: str) -> Node:
         top = self.by_id(node_id)
@@ -511,7 +558,7 @@ class Manifest:
             if known.issuperset(ids):
                 continue
             known.update(ids)
-            nid = fixed_id("outvoted:" + ",".join(ids))
+            nid = f"{n.id}.{fixed_id('outvoted:' + ','.join(ids))}"
             self._write(Node(nid, n.parent, n.name, "f", n.size, n.parts, n.mtime, n.ctime,
                              dead=self._now(), batch=nid))
             saved = True

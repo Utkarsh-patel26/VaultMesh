@@ -96,6 +96,7 @@ class Drive:
                 "--buffer-size=1M", "--dir-cache-time=5s", "--poll-interval=0", "--timeout=2h", "--contimeout=30s",
                 "--low-level-retries=10", "--transfers=2", "--no-checksum", "--log-level=NOTICE",
                 "--rc", f"--rc-addr=127.0.0.1:{rc_port}"]
+        args += ["--read-only"] if c["read_only"] else []
         args += [f"--volname={c['label']}"] if WINDOWS or sys.platform == "darwin" else []
         args += ["-o", "FileSystemName=VaultMesh"] if WINDOWS else []
         # A named remote keeps the cache folder stable, so interrupted uploads resume after a restart.

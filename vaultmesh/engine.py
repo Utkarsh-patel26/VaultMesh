@@ -18,12 +18,13 @@ from pathlib import Path
 
 from . import sealing
 from .cargo import BlockCache, Cargo, Locked
-from .carrier import MARK, SNAPSHOT, SignedOut
+from .carrier import MARK, SNAPSHOT, Gone, SignedOut
 from .carrier.local import LocalCarrier
 from .config import Config
 from .drive import Drive
+from .guard import Frozen, Surge, looks_encrypted, sampled, secret_in, suspicious_rename
 from .harbor import Harbor
-from .manifest import Manifest, NotFound, WrongKind, safe_name, split
+from .manifest import Manifest, NotFound, WrongKind, ref, safe_name, split
 
 MAGIC = b"STOW1\n"
 PULL_EVERY = 60
@@ -31,6 +32,7 @@ PUSH_DELAY = 15
 TEND_EVERY = 120
 CHECK_EVERY = 1800
 SWEEP_EVERY = 600
+SCRUB_EVERY = 900
 
 
 @dataclass
@@ -73,6 +75,7 @@ class Engine:
         self.sync_error = ""
         self.importing: dict | None = None
         self.revision = 0            # grows whenever the file tree changes
+        self.surge = Surge()
         self.transfers: dict[str, Transfer] = {}
         self.lines: deque[dict] = deque(maxlen=400)
         self.listeners: set = set()
@@ -139,11 +142,14 @@ class Engine:
             "vault": {"exists": self.has_vault, "locked": self.locked, "seal": c["seal_uploads"]},
             "sync": {"pending": bool(self.manifest.local("dirty")), "at": self.manifest.local("synced_at"),
                      "error": self.sync_error},
+            "alerts": self.manifest.local("alerts", []), "frozen": len(self.frozen),
+            "health": {"at": self.manifest.local("scrubbed_at"), "checked": len(self.manifest.local("checked", {}))},
             "imports": {"running": self.importing, "at": self.manifest.local("imported_at"),
                         "count": len(self.harbor.sources())},
             "settings": {k: c[k] for k in ("folder_channels", "letter", "label", "auto_mount", "write_mode",
                                            "write_cache_gb", "read_cache_mb", "trash_days", "import_auto", "import_mode",
-                                           "import_minutes", "import_time", "start_hidden", "theme")}
+                                           "import_minutes", "import_time", "start_hidden", "theme", "privacy", "read_only", "up_limit_kb",
+                                           "down_limit_kb", "scrub_mb_day")}
             | {"cache_dir": str(c.cache_root), "data_dir": str(c.root), "api_id": c["api_id"]},
             "cache_bytes": self.cache.bytes, "log": list(self.lines)[-150:],
         }
@@ -301,6 +307,7 @@ class Engine:
             hold = await self.carrier.open_hold(self.config["hold"])
             self.config.update(hold=hold)
         self.cargo = Cargo(self.carrier, self.cache, self._master)
+        self._set_limits()
         self._check_lock()
         try:
             await self.pull()
@@ -310,7 +317,8 @@ class Engine:
         self.status = "ready"
         self.log(f"Signed in as {self.user['name']}.")
         now = time.monotonic()
-        self._due = {"pull": now + PULL_EVERY, "tend": now + 10, "check": now + 300, "sweep": now + 60, "push": now + 2}
+        self._due = {"pull": now + PULL_EVERY, "tend": now + 10, "check": now + 300, "sweep": now + 60, "push": now + 2,
+                     "scrub": now + 600}
         self._chores = asyncio.create_task(self._run_chores())
         if self.config["auto_mount"] and self.drive.ready():
             self.spawn(self.drive.mount(), "Could not mount the drive")
@@ -487,7 +495,7 @@ class Engine:
         async with self._exchange:
             try:
                 await self._pull()
-                if self.locked or not self.manifest.local("dirty"):
+                if self.locked or self.frozen or not self.manifest.local("dirty"):
                     return
                 self.manifest.set_local("dirty", False)
                 try:
@@ -530,7 +538,8 @@ class Engine:
         plan = {"push": (self.exchange, 0, "Sync failed"), "pull": (self.pull, PULL_EVERY, "Sync failed"),
                 "tend": (self.harbor.tend_folders, TEND_EVERY, "Could not update channel folders"),
                 "check": (self.harbor.notice_deletions, CHECK_EVERY, "Could not check for deleted messages"),
-                "sweep": (self.sweep, SWEEP_EVERY, "Could not clean up")}
+                "sweep": (self.sweep, SWEEP_EVERY, "Could not clean up"),
+                "scrub": (self.scrub, SCRUB_EVERY, "Could not check stored files")}
         while True:
             await asyncio.sleep(1)
             now = time.monotonic()
@@ -593,7 +602,7 @@ class Engine:
         """Expire old trash and delete messages nothing refers to any more."""
         self._need_ready()
         await self.pull()
-        if self.locked:
+        if self.locked or self.frozen:  # the trash may hold the only good versions
             return
         self.discard(self.manifest.expire(time.time() - self.config["trash_days"] * 86400))
         queue, now = self.manifest.local("discard", []), time.time()
@@ -623,6 +632,10 @@ class Engine:
         self._need_ready()
         if self.locked:
             raise Locked("Unlock the vault before changing files.")
+        if self.frozen:
+            raise Frozen("Changes are on hold because many files were altered at once. Open VaultMesh to review them.")
+        if self.config["read_only"]:
+            raise Frozen("Read-only mode is on. Turn it off in Settings to change files.")
 
     async def receive(self, path: str, source: AsyncIterator[bytes], total: int | None, mtime: float | None = None):
         """Store a file at `path`. It appears on the drive only once Telegram has all of it."""
@@ -641,6 +654,7 @@ class Engine:
             return self.manifest.put(path, 0, [], mtime)
         for old in [k for k, v in self.transfers.items() if v.path == path and v.state == "failed"]:
             del self.transfers[old]
+        head = bytearray()
         t = Transfer(path, "up", total)
         self.transfers[t.id] = t
 
@@ -650,7 +664,7 @@ class Engine:
 
         async def work() -> list[dict]:
             chat = await self.harbor.chat_for(path)
-            return await self.cargo.stow(source, total, path, chat, self.config["seal_uploads"], progress)
+            return await self.cargo.stow(sampled(source, head), total, path, chat, self.config["seal_uploads"], progress)
 
         t.task = asyncio.create_task(work())
         self.emit()
@@ -676,9 +690,158 @@ class Engine:
         except Exception:
             self.discard(parts)
             raise
+        self._inspect(node, path, bytes(head), replaced=there is not None and node.id == there.id)
         secs = max(time.time() - t.started, 0.01)
         self.log(f"Stored {path} ({size / 1048576:.1f} MB, {size / 1048576 / secs:.1f} MB/s).")
         return node
+
+    # ------------------------------------------------------------ watching over the files
+
+    @property
+    def frozen(self) -> list[dict]:
+        """The suspicious changes that put everything on hold, or nothing."""
+        return self.manifest.local("frozen", [])
+
+    def alert(self, kind: str, path: str, text: str) -> None:
+        """Something the owner should look at; stays until dismissed."""
+        rest = [a for a in self.manifest.local("alerts", []) if (a["kind"], a["path"]) != (kind, path)]
+        self.manifest.set_local("alerts", [*rest, {"id": uuid.uuid4().hex[:8], "at": time.time(), "kind": kind,
+                                                   "path": path, "text": text}][-100:])
+        self.log(text, error=True)
+
+    def dismiss(self, alert_id: str | None = None) -> None:
+        self.manifest.set_local("alerts", [a for a in self.manifest.local("alerts", []) if alert_id and a["id"] != alert_id])
+        self.emit()
+
+    def _inspect(self, node, path: str, head: bytes, replaced: bool) -> None:
+        if not any("s" in p for p in node.parts) and (what := secret_in(path, head)):
+            self.alert("secret", path, f"{path} looks like {what} and is stored on Telegram unsealed.")
+        if replaced and looks_encrypted(path, head):
+            version = next((v.id for v in self.manifest.versions(node.id)), None)
+            self._suspect(node.id, path, version)
+
+    def move(self, src: str, dst: str, overwrite: bool = True):
+        """A move made by a program through the drive."""
+        node = self.manifest.move(src, dst, overwrite)
+        if not node.is_dir and suspicious_rename(src, dst):
+            self._suspect(node.id, src, None)
+        return node
+
+    def _suspect(self, node_id: str, was: str, version: str | None) -> None:
+        if self.surge.add(node_id, was, version) and not self.frozen:
+            self.manifest.set_local("frozen", self.surge.events)
+            self.log(f"{len(self.surge.events)} files were altered in a way ransomware does. Changes and syncing are on hold.",
+                     error=True)
+
+    def thaw(self, undo: bool) -> int:
+        """End the hold, putting the altered files back first if asked. Returns how many were put back."""
+        events, back = self.frozen, set()
+        for e in reversed(events if undo else []):
+            n = self.manifest.by_id(e["id"])
+            if n is None or n.dead:
+                continue
+            with suppress(NotFound):  # one lost version must not keep the others from coming back
+                if e["version"]:
+                    self.manifest.revert(n.id, e["version"])
+                    n = self.manifest.by_id(e["id"])
+                here = self.manifest.path_of(n)
+                if here != e["was"]:
+                    folder, _, name = e["was"].rpartition("/")
+                    name = self.manifest.free_name(self.manifest.mkdirs(folder).id, name)
+                    self.manifest.move(here, f"{folder}/{name}", overwrite=False)
+                back.add(n.id)
+        self.manifest.set_local("frozen", [])
+        self.surge.events = []
+        self.log(f"Changes are allowed again. {len(back)} file(s) were put back." if undo else "Changes are allowed again.")
+        return len(back)
+
+    async def verify(self, paths: list[str]) -> dict:
+        """Download files and compare them with their fingerprints."""
+        self._need_ready()
+        nodes = {f.id: f for p in paths for f in self.manifest.subtree(self.manifest.need(p)) if not f.is_dir}
+        damaged, unknown = [], 0
+        for n in nodes.values():
+            results = [await self._verify_part(p, [n]) for p in n.parts]
+            if False in results:
+                damaged.append(self.manifest.path_of(n))
+            elif None in results:
+                unknown += 1
+        return {"checked": len(nodes) - unknown, "unknown": unknown, "damaged": damaged}
+
+    async def _verify_part(self, part: dict, users: list) -> bool | None:
+        try:
+            ok = await self.cargo.verify(part)
+        except Gone:
+            ok = False
+        if ok is not None:
+            seen = self.manifest.local("checked", {})
+            seen[f"{part['c']}:{part['m']}"] = time.time()
+            self.manifest.set_local("checked", seen)
+        if ok is False:
+            for n in users:
+                path = self.manifest.path_of(n)
+                more = " An earlier version is available." if self.manifest.versions(n.id) else ""
+                self.alert("damaged", path, f"{path} is damaged or missing on Telegram.{more}")
+        return ok
+
+    async def scrub(self) -> None:
+        """Check the stored parts that were checked longest ago, within the daily allowance."""
+        daily, now = self.config["scrub_mb_day"] << 20, time.time()
+        purse = self.manifest.local("scrub", {"at": now, "left": daily / 24})
+        left = min(purse["left"] + daily * (now - purse["at"]) / 86400, max(daily, 2 << 30))
+        self.manifest.set_local("scrub", {"at": now, "left": left})
+        if not daily or self._needs_attention():
+            return
+        users: dict[tuple, list] = {}
+        parts: dict[tuple, dict] = {}
+        for n in self.manifest.files():
+            for p in n.parts:
+                if "h" in p or "s" in p:
+                    users.setdefault(ref(p), []).append(n)
+                    parts[ref(p)] = p
+        seen = self.manifest.local("checked", {})
+        names = {r: f"{r[0]}:{r[1]}" for r in parts}
+        seen = {k: v for k, v in seen.items() if k in set(names.values())}
+        self.manifest.set_local("checked", seen)
+        for r in sorted(parts, key=lambda r: (seen.get(names[r], 0), r)):
+            if parts[r]["n"] > left or seen.get(names[r], 0) > now - 86400:
+                break  # a big part waits until enough allowance has built up
+            await self._verify_part(parts[r], users[r])
+            left -= parts[r]["n"]
+            self.manifest.set_local("scrub", {"at": now, "left": left})
+        self.manifest.set_local("scrubbed_at", time.time())
+        self.emit()
+
+    def _needs_attention(self) -> bool:
+        return self.locked or bool(self.frozen) or bool(self.transfers)
+
+    async def merge_duplicates(self) -> dict:
+        """Keep one stored copy of equal files. The copy that stays is downloaded and checked first."""
+        self._check_writable()
+        merged = freed = 0
+        for group in self.manifest.duplicates():
+            keep = next((n for n in group if all(p.get("o") for p in n.parts)), None)
+            if keep is None:
+                continue
+            same = [n for n in group if n is not keep and all(p.get("o") for p in n.parts)
+                    and {p["c"] for p in n.parts} == {p["c"] for p in keep.parts}]
+            if not same or not all([await self._verify_part(p, [keep]) for p in keep.parts]):
+                continue
+            for n in same:
+                now_there = self.manifest.by_id(n.id)
+                kept = self.manifest.by_id(keep.id)
+                if now_there.parts != n.parts or kept.parts != keep.parts or kept.purged:  # changed while we were checking
+                    continue
+                unused = self.manifest.share_parts(keep, n)
+                self.discard(unused)
+                merged, freed = merged + 1, freed + sum(p["n"] for p in unused)
+        self.log(f"Merged {merged} duplicate(s), {freed / 1048576:.1f} MB freed on Telegram.")
+        return {"merged": merged, "freed": freed}
+
+    def _set_limits(self) -> None:
+        if self.cargo:
+            self.cargo.up.set(self.config["up_limit_kb"] << 10)
+            self.cargo.down.set(self.config["down_limit_kb"] << 10)
 
     def cancel(self, transfer_id: str) -> None:
         t = self.transfers.get(transfer_id)
@@ -710,7 +873,9 @@ class Engine:
 
     async def configure(self, values: dict) -> None:
         checks = {
-            "folder_channels": bool, "auto_mount": bool, "import_auto": bool, "start_hidden": bool,
+            "folder_channels": bool, "auto_mount": bool, "import_auto": bool, "start_hidden": bool, "privacy": bool,
+            "read_only": bool, "up_limit_kb": lambda v: min(1 << 20, max(0, int(v))),
+            "down_limit_kb": lambda v: min(1 << 20, max(0, int(v))), "scrub_mb_day": lambda v: min(102400, max(0, int(v))),
             "label": lambda v: safe_name(str(v), "VaultMesh")[:32],
             "letter": lambda v: _one_of(str(v).upper()[:1], "DEFGHIJKLMNOPQRSTUVWXYZ"),
             "write_mode": lambda v: _one_of(v, ("direct", "cache")),
@@ -725,7 +890,7 @@ class Engine:
         clean = {k: checks[k](v) for k, v in values.items()}
         remount = self.drive.mounted and any(
             self.config[k] != clean.get(k, self.config[k])
-            for k in ("letter", "label", "write_mode", "write_cache_gb", "cache_dir"))
+            for k in ("letter", "label", "write_mode", "write_cache_gb", "cache_dir", "read_only"))
         if remount:
             await self.drive.unmount()  # refuses while uploads are waiting in the write cache
         self.config.update(**clean)
@@ -737,6 +902,7 @@ class Engine:
         if "read_cache_mb" in clean:
             self.cache.limit = clean["read_cache_mb"] << 20
             self.cache.shrink()
+        self._set_limits()
         if remount:
             self.spawn(self.drive.mount(), "Could not mount the drive")
         self.emit()

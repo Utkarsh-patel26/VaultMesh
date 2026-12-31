@@ -21,6 +21,7 @@ Press the number to switch.
 | 3 | Channels | Folders that are channels, and imports |
 | 4 | Settings | Drive, copying, vault, colours, account |
 | 5 | Log | What happened, newest first |
+| 6 | Health | Integrity checks, duplicates, biggest files |
 
 In Files, the coloured blocks are the **stowage plan**: every item in the folder, bigger for bigger files,
 coloured by kind. Click to select, double-click to open.
@@ -36,10 +37,21 @@ coloured by kind. Click to select, double-click to open.
 | U, N, F2, Delete | Upload, new folder, rename, move to trash |
 | Ctrl X, C, V | Cut, copy, paste. Copies take no extra space. |
 | Ctrl A, Esc | Select all, clear |
+| P | Privacy mode: blur names and previews while sharing your screen. Explorer is not affected. |
 | ? | Show this list |
 
 Ctrl-click and Shift-click select several items. Drop files or folders from Explorer to upload them; drag a
 row onto a folder to move it. Uploading a name that exists keeps both.
+
+### Search filters
+
+Combine words with `kind:photos` (videos, music, documents, programs, archives), `ext:pdf,docx`, `size>10mb`,
+`size<1gb`, `after:2026-01-31`, `before:2026-02-28`, `sealed:no` and `in:/Folder`.
+
+### Earlier versions
+
+Select a file to see its earlier versions in the preview pane. *Bring back* swaps one in; the current contents
+become a version. Versions expire together with the trash.
 
 ## The drive
 
@@ -62,6 +74,17 @@ names, sizes are rounded, and the saved file list is sealed too. Files uploaded 
 - Changing the passphrase does not re-upload anything.
 - Sealed files do not open in the Telegram app.
 - Channels created for folders get random names while a vault exists.
+
+## Health and protection
+
+- **Changes on hold.** If 12 files are scrambled or renamed to unknown extensions within 5 minutes, VaultMesh stops
+  accepting changes and stops syncing. Check your computer, then undo the changes or allow them. This is a safety
+  net, not an antivirus, and it does not recognise every kind of attack.
+- **Credentials.** You get a warning when a private key, access token or `.env` file was stored unsealed.
+- **Integrity.** Every upload gets a fingerprint. VaultMesh re-downloads a little each day to compare; *Verify* checks
+  one file at once.
+- **Duplicates.** Merging equal files frees space on Telegram. All files stay where they are.
+- **Read-only** and **speed limits** are in Settings, Copying and cache.
 
 ## Trash
 

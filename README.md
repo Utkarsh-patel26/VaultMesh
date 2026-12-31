@@ -32,6 +32,7 @@ To look around without an account: `uv run vaultmesh --demo`
 | File browser | Stowage plan, previews (pictures, video, audio, PDF, text), drag and drop, search, command palette, five colour themes. |
 | Trash and versions | Deleted files and replaced versions stay restorable for 7 days (adjustable). |
 | Vault | Optional. Files are encrypted before leaving the computer, and tampering is detected. |
+| Protection | Holds changes when files are altered the way ransomware does it, warns about stored credentials, checks files for damage. |
 | Several computers | Sign in to the same account elsewhere and see the same files. Edits merge; nothing is overwritten. |
 | Folders as channels | Optional. Each top folder gets its own private channel, or an existing channel becomes a folder. |
 | Import | Lists files from Saved Messages, groups and channels, sorted by kind, without copying them. |

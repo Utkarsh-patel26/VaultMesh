@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
 from .carrier import MARK, Carrier
-from .sealing import BLOCK, PAYLOAD, Opener, Sealer, b64, key_id, padded_size, sealed_size, unb64
+from .sealing import BLOCK, PAYLOAD, Opener, Sealer, Tampered, b64, key_id, padded_size, sealed_size, unb64
 
 PART = int(os.environ.get("VAULTMESH_PART_MB", 1900)) * 1024 * 1024
 READ_AHEAD = 5
@@ -18,6 +18,24 @@ MEMORY_BLOCKS = 64
 
 class Locked(Exception):
     """The file is sealed and this computer does not hold the key."""
+
+
+class Throttle:
+    """Spreads transfers over time. A rate of 0 means no limit."""
+
+    def __init__(self) -> None:
+        self.rate = 0
+        self._free = 0.0
+
+    def set(self, rate: int) -> None:
+        self.rate, self._free = rate, 0.0
+
+    async def wait(self, n: int) -> None:
+        if self.rate:
+            now = asyncio.get_running_loop().time()
+            start = max(now, self._free)
+            self._free = start + n / self.rate
+            await asyncio.sleep(start - now)
 
 
 class Intake:
@@ -116,6 +134,7 @@ class Cargo:
     def __init__(self, carrier: Carrier, cache: BlockCache, master: Callable[[], bytes | None]):
         self.carrier, self.cache, self.master = carrier, cache, master
         self._fetching: dict[tuple, asyncio.Task] = {}
+        self.up, self.down = Throttle(), Throttle()
 
     # ------------------------------------------------------------ out
 
@@ -136,11 +155,13 @@ class Cargo:
                 many = i > 1 or (count or 1) > 1
                 note = f"{path}\npart {i}{f'/{count}' if count else ''} {MARK}" if many else f"{path} {MARK}"
                 base = sent
-                taken = [0]
+                taken, digest = [0], hashlib.sha256()
 
-                async def plain(taken=taken) -> AsyncIterator[bytes]:
+                async def plain(taken=taken, digest=digest) -> AsyncIterator[bytes]:
                     async for c in intake.take(part_size):
+                        await self.up.wait(len(c))
                         taken[0] += len(c)
+                        digest.update(c)
                         yield c
 
                 part = {"u": uuid.uuid4().hex[:12], "c": chat, "o": 1}
@@ -162,7 +183,7 @@ class Cargo:
                     label = f"{name}.{i:03}" if many else name
                     part["m"] = await self.carrier.put(chat, label, note, size, plain(),
                                                        lambda n, b=base: progress(b + n))
-                part["n"] = taken[0]
+                part["n"], part["h"] = taken[0], digest.hexdigest()[:32]
                 parts.append(part)
                 sent += taken[0]
                 if size is not None and taken[0] != size:
@@ -189,6 +210,7 @@ class Cargo:
         if task is None:
             async def fetch() -> bytes:
                 try:
+                    await self.down.wait(BLOCK)
                     data = await self.carrier.block(*key)
                     self.cache.add(key, data, on_disk=index in (0, last))
                     return data
@@ -197,6 +219,30 @@ class Cargo:
             task = self._fetching[key] = asyncio.create_task(fetch())
             task.add_done_callback(lambda t: t.cancelled() or t.exception())
         return await asyncio.shield(task)
+
+    async def verify(self, part: dict) -> bool | None:
+        """Download a part and check it against its fingerprint and seal, without the cache.
+        None means there is nothing to compare with: an import, or a seal this computer has no key for."""
+        opener, unit = None, BLOCK
+        if "s" in part:
+            master = self.master()
+            if master is None or key_id(master) != part["k"]:
+                return None
+            opener, unit = Opener(master, unb64(part["s"]), part["n"]), PAYLOAD
+        elif "h" not in part:
+            return None
+        digest, got = hashlib.sha256(), 0
+        for i in range((part["n"] - 1) // unit + 1):
+            await self.down.wait(BLOCK)
+            data = await self.carrier.block(part["c"], part["m"], i)
+            if opener:
+                try:
+                    data = opener.open(i, data)
+                except Tampered:
+                    return False
+            digest.update(data)
+            got += len(data)
+        return got == part["n"] and ("h" not in part or digest.hexdigest()[:32] == part["h"])
 
     async def fetch(self, parts: list[dict], start: int, end: int) -> AsyncIterator[bytes]:
         """Yield bytes [start, end). Read-ahead starts small, so peeking at a header stays cheap."""

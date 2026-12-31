@@ -33,7 +33,7 @@
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body {
-  display: grid; grid-template-rows: auto 1fr; gap: 10px; padding: 10px; overflow: hidden;
+  display: grid; grid-template-rows: auto auto minmax(0, 1fr); gap: 10px; padding: 10px; overflow: hidden;
   background: var(--sea); color: var(--text);
   font: 400 15px/1.45 Bahnschrift, "DIN Alternate", Barlow, "Segoe UI", system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
@@ -82,6 +82,16 @@ kbd { font: inherit; font-size: 13px; border: 1px solid var(--rail); border-radi
   display: flex; justify-content: space-between; min-width: 60px; overflow: hidden; }
 #bar .seg { background: var(--hull); border-radius: 6px; padding: 5px 12px; white-space: nowrap; border: 1px solid transparent; }
 #bar button.seg:hover { border-color: var(--rail); }
+
+/* things that need the owner */
+#notice { display: grid; gap: 8px; }
+#notice:empty { margin-top: -10px; }
+.notice { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; background: var(--hull);
+  border: 1px solid var(--bad); border-radius: 8px; padding: 10px 16px; }
+.notice > span { flex: 1 1 300px; overflow-wrap: anywhere; }
+
+/* privacy mode: names stay unreadable during a screen share */
+[data-private] :is(.item .name, .box span, .crumbs, .move b, .move small, .chat .name, .log, .view, .notice > span, #palette li, .toast, .who) { filter: blur(7px); }
 
 /* tiles */
 #deck { display: grid; gap: 10px; min-height: 0; outline: none; }
@@ -177,7 +187,7 @@ dialog::backdrop { background: #0007; }
 
 @media (max-width: 1020px) { #bar .seg.opt { display: none; } #deck.files { grid-template-columns: minmax(0, 1fr) 280px; } }
 @media (max-width: 760px) {
-  body { overflow: auto; grid-template-rows: auto auto; }
+  body { overflow: auto; grid-template-rows: none; }
   #bar { flex-wrap: wrap; } #bar nav { overflow-x: auto; max-width: 100%; }
   #deck.files, #deck.board { display: flex; flex-direction: column; align-items: stretch; }
   #deck .tile { flex: none; }

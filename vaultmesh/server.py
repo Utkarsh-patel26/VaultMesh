@@ -40,6 +40,8 @@ class Server:
         app.router.add_get("/api/live", self.live)
         app.router.add_get("/api/list", self.list)
         app.router.add_get("/api/file", self.file)
+        app.router.add_get("/api/versions", self.versions)
+        app.router.add_get("/api/health", self.health)
         app.router.add_put("/api/file", self.upload)
         app.router.add_get("/api/chats", self.chats)
         app.router.add_get("/api/qr.svg", self.qr)
@@ -164,6 +166,16 @@ class Server:
                    "Content-Disposition": _disposition("inline" if inline else "attachment", n.name)}
         return await send_file(request, self.e, n, headers)
 
+    async def versions(self, request):
+        return web.json_response([{"id": v.id, "size": v.size, "mtime": v.mtime, "replaced": v.dead}
+                                  for v in self.m.versions(request.query["id"])])
+
+    async def health(self, request):
+        def row(n):
+            return self._row(n, self.m.path_of(n))
+        return web.json_response({"biggest": [row(n) for n in self.m.biggest(30)],
+                                  "duplicates": [[row(n) for n in g] for g in self.m.duplicates()[:100]]})
+
     async def upload(self, request):
         path = request.query["path"]
         if "keep" in request.query and self.m.find(path):
@@ -238,6 +250,22 @@ class Server:
     async def act_restore(self, id):
         self.e._check_writable()
         return {"path": self.m.path_of(self.m.restore(id))}
+
+    async def act_revert(self, id, version):
+        self.e._check_writable()
+        self.m.revert(id, version)
+
+    async def act_verify(self, paths):
+        return await self.e.verify(paths)
+
+    async def act_merge_duplicates(self):
+        return await self.e.merge_duplicates()
+
+    async def act_thaw(self, undo):
+        return {"restored": self.e.thaw(bool(undo))}
+
+    async def act_dismiss(self, id=None):
+        self.e.dismiss(id)
 
     async def act_empty_trash(self, id=None):
         self.e._check_writable()

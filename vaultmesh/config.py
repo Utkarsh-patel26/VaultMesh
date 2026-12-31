@@ -16,7 +16,8 @@ DEFAULTS = {
     "letter": "S", "label": "VaultMesh", "mount_dir": None, "auto_mount": True,
     "write_mode": "direct", "write_cache_gb": 10, "read_cache_mb": 1024, "cache_dir": None,
     "trash_days": 7, "import_auto": True, "import_mode": "interval", "import_minutes": 30, "import_time": "03:00",
-    "start_hidden": False, "theme": "harbor",
+    "start_hidden": False, "theme": "harbor", "privacy": False, "read_only": False,
+    "up_limit_kb": 0, "down_limit_kb": 0, "scrub_mb_day": 100,
 }
 
 

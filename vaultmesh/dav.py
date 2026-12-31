@@ -196,7 +196,7 @@ class Dav:
         return web.Response(status=204 if there else 201)
 
     async def do_move(self, request, path):
-        return await self._transfer(request, path, self.m.move)
+        return await self._transfer(request, path, self.e.move)
 
     async def do_copy(self, request, path):
         return await self._transfer(request, path, self.m.copy)
