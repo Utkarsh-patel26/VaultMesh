@@ -288,12 +288,12 @@ class Manifest:
         out = [list(g.values()) for g in groups.values() if len(g) > 1]
         return sorted(out, key=lambda g: -g[0].size * (len(g) - 1))
 
-    def share_parts(self, keep: Node, other: Node) -> list[dict]:
-        """Point every file stored as `other` at `keep`'s bytes. Returns parts nothing needs any more."""
+    def share_parts(self, keep: Node, other: Node, only: set[str] | None = None) -> list[dict]:
+        """Point every file stored as `other` at `keep`'s bytes, or those of them in `only`. Returns parts nothing needs any more."""
         was = content(other)
         with self._tx():
             for n in self._query("purged=0 AND kind='f' AND size=?", other.size):
-                if content(n) == was:
+                if content(n) == was and (only is None or n.id in only):
                     n.parts = keep.parts
                     self._write(n)
         return self.unused(other.parts)

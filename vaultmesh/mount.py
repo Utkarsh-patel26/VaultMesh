@@ -442,6 +442,7 @@ class Files:
 
     def create(self, path, mode, fi=None):
         self.call(self._changing, self.m._place, path)
+        self.call(self.e.keys.sealing_for, path)  # a locked folder says so now, not after the copy
         return self._number(self._draft(path, True), None)
 
     def open(self, path, flags):
@@ -449,6 +450,7 @@ class Files:
             raise fail(errno.EACCES)
         if flags & WRITES:
             self.call(self._changing, lambda: None)
+            self.call(self.e.keys.sealing_for, path)
         with self._lock:
             d = self.drafts.get(fold(path))
             if WINDOWS and d and d.in_transit and d.users:

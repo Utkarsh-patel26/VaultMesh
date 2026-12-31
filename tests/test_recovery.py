@@ -90,7 +90,7 @@ async def test_the_key_can_be_replaced(boat):
     assert await read(b, "/s.bin") == BIG
     await a.exchange()
     await a.reseal()
-    assert not a._outdated() and {p["k"] for n in a.manifest.stored() for p in n.parts} == {a.manifest.shared("vault")["id"]}
+    assert not a.keys.due() and {p["k"] for n in a.manifest.stored() for p in n.parts} == {a.manifest.shared("vault")["id"]}
     a.cache.clear()
     assert await read(a, "/s.bin") == BIG and await read(a, "/t.txt") == b"text"
     with pytest.raises(sealing.WrongPassphrase):

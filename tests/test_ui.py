@@ -570,7 +570,7 @@ async def test_a_film_with_sound_browsers_do_not_play(page, tmp_path):
     assert await page.evaluate("document.querySelector('video').webkitAudioDecodedByteCount") > 0
     await page.select_option("label:has-text('Sound') select", label="Hindi")
     await holds(page, "document.querySelector('video').src.includes('track=2') && document.querySelector('video').readyState >= 2")
-    assert await page.evaluate("[...document.querySelectorAll('.player .row > *')].every((x) => x.getBoundingClientRect().right <= document.querySelector('.player').getBoundingClientRect().right + 1)")
+    assert await page.evaluate("[...document.querySelectorAll('.player .row > *')].every((x) => x.getBoundingClientRect().right <= document.querySelector('.view').getBoundingClientRect().right + 1)")
     await shot(page, "film")
 
 
@@ -614,3 +614,44 @@ async def test_near_you_and_watching_together(page, boat, monkeypatch, tmp_path)
     await page.click("text=Leave")
     await holds(page, "!document.body.innerText.includes('Leave')")
     await page.engine.lan.stop()
+
+
+async def test_a_folder_passphrase_and_windows_hello(page, monkeypatch):
+    e = page.engine
+    await e.receive("/Lectures/note.txt", stream(b"for my eyes"), 11)
+    await page.click(".item >> text=Lectures")
+    await page.click("text=Give it a passphrase")
+    for i, word in enumerate(("folder secret", "folder secret")):
+        await page.fill(f"dialog input >> nth={i}", word)
+    await page.click("dialog button.main")
+    await page.wait_for_selector("text=Write this down")
+    await page.click("text=I wrote it down")
+    await e.reseal()
+    await page.click("text=Lock it")
+    await page.wait_for_selector("text=This folder is locked")
+    await page.dblclick(".item >> text=Lectures")
+    await page.click(".item >> text=note.txt")
+    await page.wait_for_selector(".view input[type=password]")
+    await shot(page, "folder-locked")
+    await page.fill(".view input[type=password]", "folder secret")
+    await page.keyboard.press("Enter")
+    await page.wait_for_selector("text=for my eyes")
+
+    from test_keys import Hello
+
+    from vaultmesh import hello
+    device = Hello()
+    monkeypatch.setattr(hello, "_Windows", lambda: device)
+    monkeypatch.setattr(hello.sys, "platform", "win32")
+    e.keys.hello_there = True
+    await e.vault_create("long enough")
+    await page.keyboard.press("7")
+    await page.click(".chat:has-text('Windows Hello') >> text=Set up")
+    await page.wait_for_selector("text=Opens the vault on this computer")
+    await page.locator("text=Quicker ways in").scroll_into_view_if_needed()
+    await shot(page, "ways-in")
+    await e.vault_lock()
+    await page.wait_for_selector("text=Unlock your vault")
+    await shot(page, "vault-locked")
+    await page.click("text=Use Windows Hello")
+    await page.wait_for_selector("text=Unlock your vault", state="detached")

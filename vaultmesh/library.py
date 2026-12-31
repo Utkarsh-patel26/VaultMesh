@@ -82,7 +82,9 @@ class Library:
         """Files never read, or changed since."""
         rows = self.m.db.execute("SELECT n.id, n.name, n.size FROM nodes n LEFT JOIN facts f ON f.id=n.id WHERE n.dead=0 AND n.kind='f' "
                                  "AND n.size>0 AND (f.id IS NULL OR f.stamp<>n.stamp) ORDER BY n.size")
-        return [i for i, name, size in rows if kind_of(Node(i, "", name, "f", size))]
+        found = [i for i, name, size in rows if kind_of(Node(i, "", name, "f", size))]
+        records, seen = self.e.keys._records(), {}
+        return [i for i in found if not self.e.keys.owner(self.m.by_id(i), records, seen)] if records else found
 
     async def tend(self) -> None:
         for (gone,) in self.m.db.execute("SELECT id FROM facts WHERE id NOT IN (SELECT id FROM nodes WHERE dead=0)").fetchall():
@@ -95,7 +97,7 @@ class Library:
         for node_id in waiting:
             if time.monotonic() > until or self.e.locked or self.e.offline or not self.e.in_hours() or not self.e.config["read_files"]:
                 break
-            if (n := self.m.by_id(node_id)) and not n.dead:
+            if (n := self.m.by_id(node_id)) and not n.dead and not self.e.keys.owner(n):
                 await self._read(n)
             self.left -= 1
         if waiting:
@@ -137,8 +139,8 @@ class Library:
         self.left = 0
 
     async def thumb(self, n: Node) -> bytes:
-        name = f"thumb:{self.e._seen(n)}"
-        if (kept := await asyncio.to_thread(self.e.shelf.get, name)) is None:
+        name, shelf = f"thumb:{self.e._seen(n)}", self.e.keys.shelf(n)
+        if (kept := await asyncio.to_thread(shelf.get, name)) is None:
             if kind_of(n) != "picture":
                 raise ValueError("There is no small picture of this file.")
             async with self._few:
@@ -149,7 +151,7 @@ class Library:
                     raise
                 except Exception:  # noqa: BLE001
                     raise ValueError("This picture cannot be read.") from None
-                await asyncio.to_thread(self.e.shelf.put, name, kept)
+                await asyncio.to_thread(shelf.put, name, kept)
         return base64.b64decode(kept)
 
     # ------------------------------------------------------------ what search asks (query.py)

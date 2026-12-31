@@ -170,13 +170,13 @@ class Cargo:
 
     # ------------------------------------------------------------ out
 
-    async def stow(self, source: AsyncIterator[bytes], total: int | None, path: str, chat: str, seal: bool,
+    async def stow(self, source: AsyncIterator[bytes], total: int | None, path: str, chat: str, seal: bool | bytes,
                    progress: Callable[[int], None] = lambda n: None, *, mtime: float = 0, share: bool = True,
                    held: set | None = None, landed: Callable[[list[dict]], None] = lambda parts: None) -> list[dict]:
         """Send a stream and return the parts to record. Blocks that are stored already are not sent again; the messages
         they are in go to `held`, which must keep them from being deleted until the parts are recorded. `landed` hears
         about every message that arrived, so they can be used or removed if the rest fails."""
-        master = self.master() if seal else None
+        master = seal if isinstance(seal, bytes) else self.master() if seal else None  # bytes: a folder with its own key
         if seal and master is None:
             raise Locked("Unlock the vault before uploading.")
         key, limit, held = key_id(master) if master else "", min(self.part_size or PART, PART), set() if held is None else held

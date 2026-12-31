@@ -84,6 +84,10 @@ class Shelf:
         except (OSError, InvalidTag, ValueError):
             return None
 
+    def clear(self) -> None:
+        for f in self.folder.glob("*.box"):
+            f.unlink(missing_ok=True)
+
     def put(self, name: str, value) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)
         nonce = os.urandom(12)

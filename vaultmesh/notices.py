@@ -10,7 +10,8 @@ from . import audit, hooks
 # Actions of the server worth remembering. Everything else is reading or cosmetics.
 AUDITED = {"sign_out", "delete", "empty_trash", "vault_create", "vault_unlock", "vault_change", "vault_lock", "vault_recover", "vault_rotate",
            "recovery_key", "end_device", "restore_list", "rebuild", "make_key", "drop_key", "hook", "use_provider", "save_copy", "backup_add",
-           "backup_drop", "cast", "merge_duplicates", "drop_orphans"}
+           "backup_drop", "cast", "merge_duplicates", "drop_orphans", "folder_protect", "folder_unlock", "folder_change", "folder_unprotect", "hello", "hello_open",
+           "fido_add", "fido_open", "fido_drop"}
 DAYS = 400
 
 

@@ -46,6 +46,7 @@ from .fleet import Fleet
 from .guard import Frozen, Surge, looks_encrypted, sampled, secret_in, suspicious_rename
 from .harbor import Harbor
 from .history import History
+from .keys import Keys
 from .lan import LOOK_EVERY, Lan
 from .library import Library
 from .manifest import Manifest, Node, NotFound, WrongKind, content, ref, safe_name, split
@@ -125,6 +126,7 @@ class Engine:
         self.shelf = media.Shelf(self.config.cache_root / "shelf", self._disk_key())
         self.backups = Backups(self)
         self.syncs = Syncs(self)
+        self.keys = Keys(self)
         self.lan = Lan(self)
         self.paused = False          # every upload waits
         self.touched = time.monotonic()
@@ -228,7 +230,7 @@ class Engine:
             "paused": self.paused, "recovery": bool((self._vault() or {}).get("recovery")),
             "offline_files": {"busy": self.offline_files.busy, "bytes": self.offline_files.held, "count": len(self.offline_files.pins())},
             "backups": {"rows": self.backups.rows(), "running": self.backups.running},
-            "syncs": self.syncs.view(), "lan": self.lan.view(),
+            "syncs": self.syncs.view(), "lan": self.lan.view(), "keys": self.keys.view(),
             "searches": [{"id": i} | r for i, r in self.manifest.shared_prefix("find:").items()],
             "playlists": [{"id": i, "name": r["name"], "count": len(r["ids"])} for i, r in self.manifest.shared_prefix("play:").items()],
             "reading": self.library.left, "speeds": list(self.notices.speeds), "power": self.power, "waits": self.waits(), "cast": self.caster.now,
@@ -434,6 +436,7 @@ class Engine:
             hold = await self.carrier.open_hold(self.config["hold"])
             self.config.update(hold=hold)
             self.manifest.set_local("user", self.user)
+        self.spawn(self.keys.look(), "Could not ask Windows Hello")
         self._gather()
         self.cargo = Cargo(self.carrier, self.cache, self._master, self._key)
         self.cargo.part_size = self.config["part_mb"] << 20
@@ -506,7 +509,7 @@ class Engine:
         self.library.clear()
         self.manifest.wipe()
         self.cache.clear()
-        self.config.update(session=None, account=None, hold=None, master_key=None, seal_uploads=False, provider=None, stores={})
+        self.config.update(session=None, account=None, hold=None, master_key=None, seal_uploads=False, provider=None, stores={}, hello=None)
         self.status, self.user, self.locked, self._foreign_vault = "signed-out", None, False, None
         self.log("Signed out. Your files stay on Telegram.")
 
@@ -568,7 +571,9 @@ class Engine:
         return bytes.fromhex(k) if k else None
 
     def _key(self, key: str) -> bytes | None:
-        """The master key with this id: the current one, or one from before a rotation."""
+        """The master key with this id: the current one, one from before a rotation, or an open folder's."""
+        if folder := self.keys.key(key):
+            return folder
         master, vault = self._master(), self._vault() or {}
         if master is None or sealing.key_id(master) != vault.get("id"):
             return None
@@ -620,7 +625,7 @@ class Engine:
     async def _rewrap(self, master: bytes, passphrase: str) -> None:
         was = self._vault() or {}
         new = await asyncio.to_thread(sealing.wrap, master, passphrase)
-        self.manifest.share("vault", new | {k: was[k] for k in ("recovery", "old") if k in was})
+        self.manifest.share("vault", new | {k: was[k] for k in ("recovery", "old", "keys") if k in was})
 
     async def vault_lock(self) -> None:
         """Forget the key on this computer until the passphrase is entered again."""
@@ -634,6 +639,8 @@ class Engine:
                     await self.exchange()
         self.manifest.set_local("seal_choice", self.config["seal_uploads"])
         self.config.update(master_key=None)
+        self.keys.open.clear()
+        self.keys.aside.clear()
         self._old_keys.clear()
         self.cache.clear()
         self._check_lock()
@@ -682,28 +689,19 @@ class Engine:
             self.manifest.share("vault", vault)
             self._check_lock()
             raise
-        self.log("The vault has a new key. Files are sealed again with it in the background. Make a new recovery key; the old one no longer works.")
+        self.log("The vault has a new key. Files are sealed again with it in the background. Make a new recovery key, and add Windows Hello and security keys again; the old ones no longer work.")
         self._due["reseal"] = time.monotonic() + 5
-
-    def _outdated(self) -> list[dict]:
-        """Stored contents still sealed with an earlier key, smallest first, trash included."""
-        now = (self._vault() or {}).get("id")
-        seen, out = set(), []
-        for n in self.manifest.stored():
-            if any("s" in p and p["k"] != now for p in n.parts) and content(n) not in seen:
-                seen.add(content(n))
-                out.append(n)
-        return sorted(out, key=lambda n: (n.size, n.id))
 
     async def reseal(self) -> None:
         """Send what an earlier key sealed again. One file at a time and only while nothing else moves; a restart
         continues where it stopped, because each finished file already counts."""
-        todo = [n for n in self._outdated() if all(p.get("o") for p in n.parts)] if self.has_vault and not self.locked else []
+        self.keys.tidy()
+        todo = self.keys.due() if self.status == "ready" and not self.locked else []
         self.manifest.set_local("reseal_left", len(todo))
         if not todo or self._needs_attention() or self.config["read_only"] or not self.in_hours():
             return
         try:
-            for i, n in enumerate(todo):
+            for i, (n, key, folder) in enumerate(todo):
                 path = self.manifest.path_of(n)
                 self.resealing = {"done": i, "total": len(todo), "name": n.name}
                 t = Transfer(path, "reseal", n.size)
@@ -713,9 +711,9 @@ class Engine:
                     t.done = done
                     self.emit()
                 try:
-                    fresh = await self.cargo.stow(self.cargo.fetch(n.parts, 0, n.size), n.size, path, n.parts[0]["c"], True, progress,
+                    fresh = await self.cargo.stow(self.cargo.fetch(n.parts, 0, n.size), n.size, path, n.parts[0]["c"], key, progress,
                                                   mtime=n.mtime, held=t.held, landed=lambda parts, t=t, path=path: self._land(t.id, path, parts))
-                    unused = self.manifest.share_parts(Node(n.id, "", n.name, "f", parts=fresh), n)
+                    unused = self.manifest.share_parts(Node(n.id, "", n.name, "f", parts=fresh), n, self.keys.within(folder))
                     self._settle(t.id, keep=False)
                     self.cargo.index.add(fresh)
                     self._purged(unused + self.manifest.unused(fresh))  # the latter when the file changed meanwhile
@@ -724,7 +722,8 @@ class Engine:
                 self.manifest.set_local("reseal_left", len(todo) - i - 1)
                 if self._needs_attention() or not self.in_hours():
                     return
-            self.log(f"{len(todo)} file(s) are now sealed with the new key.")
+            self.log(f"{len(todo)} file(s) are now sealed with the key they should have.")
+            self.keys.tidy()
         finally:
             self.resealing = None
             self.emit()
@@ -753,6 +752,7 @@ class Engine:
 
     async def _watch_lock(self) -> None:
         minutes, now = self.config["lock_minutes"], time.monotonic()
+        self.keys.tend()
         if not self.has_vault or self.locked or not (minutes or self.config["lock_with_screen"]):
             return
         if any(t.state == "active" for t in self.transfers.values()):
@@ -854,7 +854,7 @@ class Engine:
         self._check_writable()
         if self.offline:
             raise OSError(NO_INTERNET)
-        masters = [m for m in [self._master(), *(self._key(o["id"]) for o in (self._vault() or {}).get("old", []))] if m]
+        masters = [m for m in [self._master(), *(self._key(o["id"]) for o in (self._vault() or {}).get("old", [])), *self.keys.open.values()] if m]
         async with self._exchange, self._chores_lock:
             for msg in await self.carrier.snapshots(self.manifest.local("snapshot", 0)):  # unreadable, or we would have it
                 self.manifest.set_local("snapshot", msg)
@@ -1109,6 +1109,7 @@ class Engine:
             self.manifest.mkdirs(parent)  # some clients send the file before its folder
         if total == 0:
             return self.manifest.put(path, 0, [], mtime)
+        seal = self.keys.sealing_for(path)
         for old in [k for k, v in self.transfers.items() if v.path == path and v.state == "failed"]:
             del self.transfers[old]
         head = bytearray()
@@ -1123,7 +1124,7 @@ class Engine:
             chat = await self.harbor.chat_for(path)
             if chat == "hold" and self.fleet:
                 chat = self.fleet.place(path, total)
-            return await self.cargo.stow(self._paced(sampled(source, head), t), total, path, chat, self.config["seal_uploads"], progress,
+            return await self.cargo.stow(self._paced(sampled(source, head), t), total, path, chat, seal, progress,
                                          mtime=mtime or time.time(), share=self.config["share_blocks"], held=t.held,
                                          landed=lambda parts: self._land(t.id, path, parts))
 
@@ -1378,24 +1379,24 @@ class Engine:
         if not media.available():
             return {"subtitles": [], "audio": [], "video": [], "quick": False}
         name = "tracks2:" + self._seen(node)
-        if (about := self.shelf.get(name)) is None:
+        if (about := self.keys.shelf(node).get(name)) is None:
             about = await asyncio.to_thread(media.tracks, StoredFile(self, node, asyncio.get_running_loop(), 256 << 10))
-            self.shelf.put(name, about)
+            self.keys.shelf(node).put(name, about)
         for s in about["subtitles"]:
-            s["ready"] = self.shelf.get(f"subs:{self._seen(node)}:{s['index']}") is not None
+            s["ready"] = self.keys.shelf(node).get(f"subs:{self._seen(node)}:{s['index']}") is not None
         return about
 
     async def film_pictures(self, node, many: int = 24) -> list[dict]:
         """Small pictures spread over a film, made once."""
         name = f"strip:{self._seen(node)}"
-        if (have := self.shelf.get(name)) is None:
+        if (have := self.keys.shelf(node).get(name)) is None:
             seconds = (await self.film(node)).get("seconds", 0)
             if not seconds:
                 return []
             times = [round(seconds * (i + 0.5) / many, 2) for i in range(many)]
             shots = await asyncio.to_thread(frames.pictures, StoredFile(self, node, asyncio.get_running_loop(), 512 << 10), times, 200)
             have = [{"at": t, "jpeg": base64.b64encode(p).decode()} for t, p in zip(times, shots, strict=True) if p]
-            self.shelf.put(name, have)
+            self.keys.shelf(node).put(name, have)
         return have
 
     async def film_with_sound(self, node, track: int, start: float) -> AsyncIterator[bytes]:
@@ -1465,7 +1466,7 @@ class Engine:
             follower = asyncio.create_task(follow())
             try:
                 for index, text in (await asyncio.to_thread(media.subtitles, file, wanted, lambda: t.state == "cancelled")).items():
-                    self.shelf.put(f"subs:{self._seen(node)}:{index}", text)
+                    self.keys.shelf(node).put(f"subs:{self._seen(node)}:{index}", text)
             except InterruptedError:
                 pass
             finally:

@@ -5,6 +5,7 @@ import { $, KIND, act, ask, button, call, check, chip, count, ext, fileUrl, h, j
 import { stage, viewOf } from "./viewer.js";
 import { listsTile as playlistsTile, loadLibrary, photosTile, readTile, relatedList, renameMany, savedTile, tagLine } from "./library.js";
 import { bindings, combo, help, keepTile, programsTile, rebuildTile, shortcutsTile, sortTile, storageTile } from "./rules.js";
+import { folderKeys, guardOf, isShut, shut, waysIn, waysSetup } from "./keys.js";
 import { nearTile } from "./near.js";
 import { syncTile } from "./sync.js";
 import { rescueTile, storageForm, storesTile } from "./stores.js";
@@ -198,13 +199,13 @@ function otherStorage() {
 }
 
 function lockedTile() {
-  return region("locked", [S.recovery], () => {
+  return region("locked", [S.recovery, S.keys], () => {
     const pass = h("input", { type: "password", autocomplete: "off", autofocus: true });
     return h("section.tile", h("form.pad", { onsubmit: async (e) => { e.preventDefault(); await act("vault-unlock", { passphrase: pass.value }, "Vault unlocked"); } },
       h("h1", "Unlock your vault"),
       h("p.dim", "The file list in this account is sealed. Enter the vault passphrase to open it on this computer."),
       h("label.field", h("span", "Vault passphrase"), pass),
-      h("div.row", h("button.main", "Unlock"), S.recovery && button("Use the recovery key", async () => {
+      h("div.row", h("button.main", "Unlock"), waysIn(S), S.recovery && button("Use the recovery key", async () => {
         const got = await ask({ title: "Open with the recovery key", text: "You also choose a new passphrase, because the old one is forgotten.", ok: "Open the vault",
           fields: [{ label: "Recovery key" }, { label: "New passphrase, at least 8 characters", type: "password", autocomplete: "new-password" }, { label: "Repeat it", type: "password", autocomplete: "new-password" }] });
         if (!got) return;
@@ -472,20 +473,20 @@ function filesTile() {
 
 function previewTile() {
   const r = F.preview;
-  return region("preview", [r && [r.id, r.path, r.size, r.mtime, r.offline, r.tags], !r && [S.stats, S.user?.name]], () => {
+  return region("preview", [r && [r.id, r.path, r.size, r.mtime, r.offline, r.tags, guardOf(S, r.path)], !r && [S.stats, S.user?.name]], () => {
     if (!r) {
       return h("section.tile", { "aria-label": "Overview" }, h("div.pad", h("h2", "Aboard"),
         h("p", `${count(S.stats.files, "file")} in ${count(S.stats.folders, "folder")}, ${size(S.stats.bytes)} in total.`),
         h("p.dim", "Select a file to look at it here. Press ? for every shortcut.")));
     }
-    const view = r.dir ? null : viewOf(r, S);
+    const closed = isShut(S, r.path), view = closed ? shut(S, r.path) : r.dir ? null : viewOf(r, S);
     return h("section.tile", { "aria-label": "Preview" },
       h("div.top", h("h2.crumbs", r.name)), view && h("div.view", view),
       h("div.facts", h("span.dim", r.dir ? "Folder" : `${size(r.size)}${r.parts > 1 ? ` in ${r.parts} parts` : ""}`),
         h("span.dim", `Changed ${new Date(r.mtime * 1000).toLocaleString()}`),
         r.sealed && h("span.dim", "Sealed. Telegram only sees scrambled bytes."),
         r.borrowed && h("span.dim", "Points at a message in one of your chats. Deleting it here leaves the message alone."),
-        h("div.row", !r.dir && button("Full view", () => fullView(r), "main"), button(r.dir ? "Open" : "Download", () => activate(r)),
+        h("div.row", !r.dir && !closed && button("Full view", () => fullView(r), "main"), button(r.dir ? "Open" : "Download", () => activate(r)), r.dir && folderKeys(S, r),
           r.dir ? button("As it was on a day", () => asOf(r)) : S.drive.mounted && button("Open with another program", () => act("open-file", { path: r.path })), button("Verify", () => verify([r.path])),
           button(r.offline ? "Do not keep offline" : "Keep offline", async () => {
             if (!await act("offline", { paths: [r.path], on: !r.offline }, r.offline ? "It opens from Telegram again" : "Downloading it so it opens without internet")) return;
@@ -877,7 +878,7 @@ function saveTile() {
 
 function lockTile() {
   const v = S.vault, s = S.settings;
-  return region("lock", [v, S.recovery, s.lock_minutes, s.lock_with_screen], () => h("section.tile", h("div.pad", h("h1", "Vault lock"),
+  return region("lock", [v, S.keys, S.recovery, s.lock_minutes, s.lock_with_screen], () => h("section.tile", h("div.pad", h("h1", "Vault lock"),
     !v.exists ? [h("p.dim", "Create a vault in Settings first. Then it can lock itself when you leave."), h("div.row", button("Open Settings", () => go("settings")))] : [
       h("p.dim", "While the vault is locked, the drive looks empty and nothing opens until the passphrase is entered."),
       h("label.field", h("span", "Lock when not used for"), select([[0, "Never"], [5, "5 minutes"], [15, "15 minutes"], [60, "1 hour"], [240, "4 hours"]], s.lock_minutes, (x) => set({ lock_minutes: +x }))),
@@ -887,7 +888,7 @@ function lockTile() {
         const got = await ask({ title: "Make a recovery key", text: "It opens the vault if you forget the passphrase.", ok: "Make the key", fields: [{ label: "Vault passphrase", type: "password" }] });
         const o = got && await act("recovery-key", { passphrase: got[0] });
         if (o) showSecret({ title: "Write this down", text: "It is shown only once. Keep it on paper, away from this computer.", ok: "I wrote it down", label: "Recovery key", value: o.key });
-      }))])));
+      })), h("h2", "Quicker ways in"), waysSetup(S)])));
 }
 
 function devicesTile() {

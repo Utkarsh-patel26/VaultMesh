@@ -31,6 +31,12 @@ desktop = [
   "QtPy>=2.4; sys_platform == 'linux'",
   "av>=14",
   "pypdf>=5",
+  "fido2>=2",
+  "winrt-runtime>=3 ; sys_platform == 'win32'",
+  "winrt-windows-security-credentials>=3 ; sys_platform == 'win32'",
+  "winrt-windows-security-cryptography>=3 ; sys_platform == 'win32'",
+  "winrt-windows-storage-streams>=3 ; sys_platform == 'win32'",
+  "winrt-windows-foundation>=3 ; sys_platform == 'win32'",
 ]
 
 [project.scripts]

@@ -299,7 +299,7 @@ class Server:
         """Pictures of a film. Without `make`, only when they were made before."""
         n = self.m.need(request.query.get("path", ""))
         if "make" not in request.query:
-            return web.json_response({"rows": self.e.shelf.get(f"strip:{self.e._seen(n)}") or []})
+            return web.json_response({"rows": self.e.keys.shelf(n).get(f"strip:{self.e._seen(n)}") or []})
         return web.json_response({"rows": await self.e.film_pictures(n)})
 
     async def sound(self, request):
@@ -396,7 +396,7 @@ class Server:
     async def subtitle(self, request):
         n = self.m.need(request.query.get("path", ""))
         if "index" in request.query:
-            if (text := self.e.shelf.get(f"subs:{self.e._seen(n)}:{int(request.query['index'])}")) is None:
+            if (text := self.e.keys.shelf(n).get(f"subs:{self.e._seen(n)}:{int(request.query['index'])}")) is None:
                 raise ValueError("Those subtitles are not ready.")
             return web.Response(text=text, content_type="text/vtt", charset="utf-8")
         if n.is_dir or not n.name.lower().endswith((".srt", ".vtt")) or n.size > 5 << 20:
@@ -881,6 +881,36 @@ class Server:
 
     async def act_vault_change(self, old, new):
         await self.e.vault_change(old, new)
+
+    async def act_folder_protect(self, path, passphrase):
+        return {"key": await self.e.keys.protect(path, passphrase)}
+
+    async def act_folder_unlock(self, id, passphrase):
+        await self.e.keys.unlock(id, passphrase)
+
+    async def act_folder_lock(self, id):
+        self.e.keys.lock(id)
+
+    async def act_folder_change(self, id, old, new):
+        await self.e.keys.change(id, old, new)
+
+    async def act_folder_unprotect(self, id, passphrase):
+        await self.e.keys.unprotect(id, passphrase)
+
+    async def act_hello(self, on):
+        await self.e.keys.hello_on() if on else self.e.keys.hello_off()
+
+    async def act_hello_open(self):
+        await self.e.keys.hello_open()
+
+    async def act_fido_add(self, name="Security key"):
+        await self.e.keys.fido_add(name)
+
+    async def act_fido_open(self):
+        await self.e.keys.fido_open()
+
+    async def act_fido_drop(self, id):
+        self.e.keys.fido_drop(id)
 
     async def act_vault_seal(self, on):
         self.e.vault_seal(bool(on))
