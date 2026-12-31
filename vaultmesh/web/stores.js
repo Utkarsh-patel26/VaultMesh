@@ -1,9 +1,7 @@
 // Several storages in one drive, and what to do when something was lost.
 
-import { $, act, ask, button, count, h, newPassphrase, select, size, toast } from "./kit.js";
+import { $, act, ask, button, count, field, h, input, newPassphrase, select, size, toast } from "./kit.js";
 
-const field = (label, input) => h("label.field", h("span", label), input);
-const input = (value = "", more = {}) => h("input", { value, spellcheck: false, autocomplete: "off", ...more });
 
 /** Choose a kind of storage and where it is. `work(name, options, label)` returns something when it went well. */
 export function storageForm(kinds, { title, text, ok, named = false }, work) {

@@ -541,7 +541,7 @@ async def test_sync_and_conflicts(page, tmp_path, monkeypatch):
     await page.wait_for_selector(".clash", state="detached")
     await e.syncs.run(pair["id"])
     assert (top / "plan.txt").read_bytes() == b"drive's" and len(list(top.glob("plan*"))) == 1
-    await page.click("section:has(h1:text('Sync folders')) >> text=Folders")
+    await page.click("section:has(h1:text('Sync folders')) >> button:text-is('Folders')")
     await page.wait_for_selector("text=There are no folders in it yet.")
 
 
@@ -570,4 +570,47 @@ async def test_a_film_with_sound_browsers_do_not_play(page, tmp_path):
     assert await page.evaluate("document.querySelector('video').webkitAudioDecodedByteCount") > 0
     await page.select_option("label:has-text('Sound') select", label="Hindi")
     await holds(page, "document.querySelector('video').src.includes('track=2') && document.querySelector('video').readyState >= 2")
+    assert await page.evaluate("[...document.querySelectorAll('.player .row > *')].every((x) => x.getBoundingClientRect().right <= document.querySelector('.player').getBoundingClientRect().right + 1)")
     await shot(page, "film")
+
+
+async def test_near_you_and_watching_together(page, boat, monkeypatch, tmp_path):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("needs ffmpeg")
+    film = tmp_path / "f.mp4"
+    await asyncio.to_thread(subprocess.run, [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=d=60:s=320x180:r=12", "-c:v", "libx264", "-preset", "ultrafast", "-movflags", "+faststart", str(film)], check=True)
+    e, data = page.engine, film.read_bytes()
+    await e.receive("/A film.mp4", stream(data), len(data))
+    e.config.update(lan_name="Desk")
+    e.lan._secret()
+    await e.exchange()
+    other = await boat("Laptop")
+    other.config.update(lan=True, lan_name="Laptop")
+    monkeypatch.setattr("vaultmesh.lan._addresses", lambda: ["127.0.0.1"])
+    monkeypatch.setattr(e.lan, "tend", lambda: asyncio.sleep(0))
+    for x in (e, other):
+        await x.lan.start("127.0.0.1", 0)
+    e.config.update(lan=True)
+    await e.lan.look([("127.0.0.1", other.lan.port)])
+    await other.lan.look([("127.0.0.1", e.lan.port)])
+    await other.lan.send_text(e.manifest.clock.device, "See you at 8")
+    await page.keyboard.press("4")
+    await page.wait_for_selector(".chat >> text=Laptop")
+    await page.wait_for_selector("text=See you at 8")
+    monkeypatch.setattr("vaultmesh.phone.PORT", 0)
+    await page.click("text=Let my phone connect on this network")
+    await page.click("text=Connect a phone")
+    await page.wait_for_selector("img.qr")
+    await page.click("dialog button.main")
+    await shot(page, "near")
+    other.lan.host("/A film.mp4")
+    await other.lan.follow(30, True, "play")
+    await page.click("button:text('Watch together')")
+    await page.click("dialog button.main")
+    await holds(page, "document.querySelector('video')?.currentTime > 29.5 && !document.querySelector('video').paused")
+    await other.lan.follow(12, False, "pause")
+    await holds(page, "document.querySelector('video').paused && Math.abs(document.querySelector('video').currentTime - 12) < 0.2")
+    await page.click("text=Leave")
+    await holds(page, "!document.body.innerText.includes('Leave')")
+    await page.engine.lan.stop()

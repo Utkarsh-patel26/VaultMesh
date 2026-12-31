@@ -20,7 +20,7 @@ BOX = 28             # what encryption adds to each block
 
 
 def _name(part: dict) -> str:
-    return f"{part['c']}_{part['m']}.box"
+    return f"{part['c']}_{part['m']}.box".replace(":", "~")  # a storage's name ends with a colon, see fleet.py
 
 
 def _blocks(part: dict) -> int:

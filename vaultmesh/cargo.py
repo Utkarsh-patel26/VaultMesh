@@ -161,6 +161,7 @@ class Cargo:
         self._fetching: dict[tuple, asyncio.Task] = {}
         self._warming: set[asyncio.Task] = set()
         self.up, self.down = Throttle(), Throttle()
+        self.neighbours = None  # other computers here, see lan.py
         self.offline = None  # files kept on this computer, see offline.py
         self.reachable = lambda chat, msg: True
         self.part_size = 0            # largest message, 0: PART
@@ -275,6 +276,9 @@ class Cargo:
                     if self.offline and (data := await self.offline.block(part, index)) is not None:
                         self.cache.add(key, data, on_disk=False)
                         return data
+                    if self.neighbours and (data := await self.neighbours(part, index)) is not None:
+                        self.cache.add(key, data, on_disk=index in (0, last))
+                        return data
                     if not self.reachable(part["c"], part["m"]):
                         raise OSError(errno.ENETDOWN, NO_INTERNET)
                     await self.down.wait(BLOCK)
@@ -286,6 +290,13 @@ class Cargo:
             task = self._fetching[key] = asyncio.create_task(fetch())
             task.add_done_callback(lambda t: t.cancelled() or t.exception())
         return await asyncio.shield(task)
+
+    async def kept(self, chat: str, msg: int, index: int) -> bytes | None:
+        """A stored block if it is on this computer already. For neighbours; nothing is downloaded for them."""
+        part = {"c": chat, "m": msg}
+        if self.offline and self.offline.has(part) and (data := await self.offline.block(part, index)):
+            return data
+        return self.cache.get((chat, msg, index))
 
     def close(self) -> None:
         for t in [*self._warming, *self._fetching.values()]:

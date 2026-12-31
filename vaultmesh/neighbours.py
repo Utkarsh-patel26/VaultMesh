@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import os
+import secrets
 import socket
 import ssl
 import struct
@@ -85,6 +86,21 @@ async def _close(writer):
         await asyncio.wait_for(writer.wait_closed(), 1)
 
 
+def free_port(host):
+    """A number that is free for TCP and UDP. Windows reserves whole runs of numbers for one of the two, so the next free one
+    for TCP, and the hundred after it, can all be refused for UDP."""
+    for _ in range(50):
+        port = 20000 + secrets.randbelow(27000)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as t, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+                t.bind((host, port))
+                u.bind((host, port))
+            return port
+        except OSError:
+            continue
+    raise OSError("No free port was found.")
+
+
 @asynccontextmanager
 async def listen(secret, host, port, lookup):
     """lookup(full_sha256_hex) is async and returns stored bytes or None."""
@@ -108,12 +124,16 @@ async def listen(secret, host, port, lookup):
             active.discard(task)
             await _close(writer)
 
+    port = port or free_port(host)
     server = await asyncio.start_server(serve, host, port, family=socket.AF_INET, ssl=_context(secret, True),
                                         ssl_handshake_timeout=4)
-    async with server:
-        port = server.sockets[0].getsockname()[1]
+    try:
         transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
             lambda: _Responder(secret), local_addr=(host, port), family=socket.AF_INET)
+    except OSError:
+        server.close()
+        raise
+    async with server:
         try:
             yield port
         finally:

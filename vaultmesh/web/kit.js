@@ -126,6 +126,8 @@ export function select(options, value, change) {
   return h("select", { onchange: (e) => change(e.target.value) }, options.map(([v, l]) => h("option", { value: v, selected: String(v) === String(value) }, l)));
 }
 
+export const field = (label, control) => h("label.field", h("span", label), control);
+export const input = (value = "", more = {}) => h("input", { value, spellcheck: false, autocomplete: "off", ...more });
 export function check(label, note, on, change) {
   return h("label.check", h("input", { type: "checkbox", checked: on, onchange: (e) => change(e.target.checked) }), h("span", label, note && h("small", note)));
 }

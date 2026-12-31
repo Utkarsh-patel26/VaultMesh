@@ -25,7 +25,7 @@ export function syncTile(S, region) {
   return region("sync", [y], () => h("section.tile", h("div.pad", h("h1", "Sync folders"),
     h("p.dim", "A folder on this computer and one on the drive stay the same, in both directions. What is replaced or deleted stays in the drive's trash, and for 30 days in a hidden folder here."),
     y.conflicts.length > 0 && h("div.clash", h("h2", `Changed on both sides: ${count(y.conflicts.length, "file")}`), y.conflicts.map(conflict)),
-    y.rows.length > 0 && h("div.chats", y.rows.map((p) => h("div.chat", h("span.name", `${p.from} and ${p.to}`, h(p.problem ? "small.bad" : "small", line(p))),
+    y.rows.length > 0 && h("div.chats.tall", y.rows.map((p) => h("div.chat", h("span.name", `${p.from} and ${p.to}`, h(p.problem ? "small.bad" : "small", line(p))),
       p.stopped && button("They were meant to go", async () => {
         if (await ask({ title: "Delete them on the other side too?", text: `${p.problem} If you deleted them on purpose, continue. They go to the trash first.`, ok: "Delete them there too", danger: true })) await act("sync-now", { id: p.id, sure: true });
       }, "plain"),

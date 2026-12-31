@@ -46,6 +46,7 @@ from .fleet import Fleet
 from .guard import Frozen, Surge, looks_encrypted, sampled, secret_in, suspicious_rename
 from .harbor import Harbor
 from .history import History
+from .lan import LOOK_EVERY, Lan
 from .library import Library
 from .manifest import Manifest, Node, NotFound, WrongKind, content, ref, safe_name, split
 from .notices import Notices
@@ -124,6 +125,7 @@ class Engine:
         self.shelf = media.Shelf(self.config.cache_root / "shelf", self._disk_key())
         self.backups = Backups(self)
         self.syncs = Syncs(self)
+        self.lan = Lan(self)
         self.paused = False          # every upload waits
         self.touched = time.monotonic()
         self._screen_seen = 0.0
@@ -226,7 +228,7 @@ class Engine:
             "paused": self.paused, "recovery": bool((self._vault() or {}).get("recovery")),
             "offline_files": {"busy": self.offline_files.busy, "bytes": self.offline_files.held, "count": len(self.offline_files.pins())},
             "backups": {"rows": self.backups.rows(), "running": self.backups.running},
-            "syncs": self.syncs.view(),
+            "syncs": self.syncs.view(), "lan": self.lan.view(),
             "searches": [{"id": i} | r for i, r in self.manifest.shared_prefix("find:").items()],
             "playlists": [{"id": i, "name": r["name"], "count": len(r["ids"])} for i, r in self.manifest.shared_prefix("play:").items()],
             "reading": self.library.left, "speeds": list(self.notices.speeds), "power": self.power, "waits": self.waits(), "cast": self.caster.now,
@@ -244,7 +246,7 @@ class Engine:
                                            "import_minutes", "import_time", "start_hidden", "theme", "privacy", "read_only", "up_limit_kb",
                                            "down_limit_kb", "scrub_mb_day", "lock_minutes", "lock_with_screen",
                                            "list_backups", "backup_minutes", "part_mb", "share_blocks", "hours_from", "hours_to", "restore_days", "api_port", "shortcuts",
-                                           "read_files", "pause_metered", "pause_battery", "send_menu", "foresee")}
+                                           "read_files", "pause_metered", "pause_battery", "send_menu", "foresee", "lan", "lan_name", "phone")}
             | {"cache_dir": str(c.cache_root), "data_dir": str(c.root), "api_id": c["api_id"]},
             "cache_bytes": self.cache.bytes, "log": list(self.lines)[-150:],
         }
@@ -437,6 +439,7 @@ class Engine:
         self.cargo.part_size = self.config["part_mb"] << 20
         self._reindex()
         self.cargo.offline = self.offline_files
+        self.cargo.neighbours = lambda part, i: self.lan.block(part, i) if self.lan.peers else _nothing()
         self.cargo.reachable = lambda chat, msg: self.fleet.readable(chat, msg) if self.fleet else not self.offline
         self._set_limits()
         self._check_lock()
@@ -454,7 +457,7 @@ class Engine:
         now = time.monotonic()
         self._due = {"pull": now + PULL_EVERY, "tend": now + 10, "check": now + 300, "sweep": now + 60, "push": now + 2,
                      "scrub": now + 600, "lists": now + 120, "keep": now + 20, "lock": now + WATCH_LOCK,
-                     "reseal": now + 60, "sort": now + SORT_EVERY, "read": now + 20, "power": now + 3, "day": now + 60, "fleet": now + 8, "sync": now + 12, "resume": now + 5}
+                     "reseal": now + 60, "sort": now + SORT_EVERY, "read": now + 20, "power": now + 3, "day": now + 60, "fleet": now + 8, "sync": now + 12, "lan": now + 6, "resume": now + 5}
         if self.offline:
             self._due["pull"] = now + RETRY_OFFLINE
         self.touched = time.monotonic()
@@ -531,6 +534,7 @@ class Engine:
             except Exception as e:  # noqa: BLE001 - it is saved locally and goes out next time
                 self.fail("The file list will be saved to Telegram next time", e)
         await self.caster.stop()
+        await self.lan.stop()
         await self.notices.keep_day()
         await self.cancel_login()
         await self._stop_work(force=True)
@@ -940,9 +944,10 @@ class Engine:
                 "keep": (self.offline_files.tend, OFFLINE_EVERY, "Could not keep files on this computer"),
                 "resume": (self._resume_copy, 0, "Could not continue saving files"),
                 "fleet": (self._tend_fleet, 60, "Could not look after the other storages"),
+                "lan": (self.lan.tend, LOOK_EVERY, "Could not use the local network"),
                 "sync": (self.syncs.tend, SYNC_EVERY, "Could not sync a folder"),
                 "lock": (self._watch_lock, WATCH_LOCK, "Could not lock the vault")}
-        apart = {"read", "power", "keep", "lock", "lists", "reseal", "fleet", "sync"}  # may take long, or must not wait for something that does
+        apart = {"read", "power", "keep", "lock", "lists", "reseal", "fleet", "sync", "lan"}  # may take long, or must not wait for something that does
         while True:
             await asyncio.sleep(1)
             now = time.monotonic()
@@ -1515,7 +1520,7 @@ class Engine:
 
     async def configure(self, values: dict) -> None:
         checks = {
-            "folder_channels": bool, "read_files": bool, "pause_metered": bool, "pause_battery": lambda v: min(100, max(0, int(v))), "send_menu": bool, "foresee": bool, "auto_mount": bool, "import_auto": bool, "start_hidden": bool, "privacy": bool,
+            "folder_channels": bool, "read_files": bool, "pause_metered": bool, "pause_battery": lambda v: min(100, max(0, int(v))), "send_menu": bool, "foresee": bool, "lan": bool, "phone": bool, "lan_name": lambda v: str(v).strip()[:60], "auto_mount": bool, "import_auto": bool, "start_hidden": bool, "privacy": bool,
             "read_only": bool, "up_limit_kb": lambda v: min(1 << 20, max(0, int(v))),
             "down_limit_kb": lambda v: min(1 << 20, max(0, int(v))), "scrub_mb_day": lambda v: min(102400, max(0, int(v))),
             "label": lambda v: safe_name(str(v), "Personal Storage")[:32],
@@ -1564,6 +1569,10 @@ class Engine:
         if remount:
             self.spawn(self.drive.mount(), "Could not mount the drive")
         self.emit()
+
+
+async def _nothing() -> None:
+    return None
 
 
 def natural(name: str) -> list:

@@ -256,6 +256,7 @@ span.down::before { background: var(--videos); }
 .checks { display: grid; gap: 6px; margin: 10px 0; }
 
 /* films */
+.player { display: grid; grid-template-columns: minmax(0, 1fr); }
 .moments { display: flex; overflow-x: auto; gap: 4px; padding: 4px 0; }
 .moments button { display: grid; gap: 2px; padding: 3px; flex: none; justify-items: center; }
 .moments img { height: 60px; width: auto; border-radius: 3px; }
@@ -265,3 +266,5 @@ span.down::before { background: var(--videos); }
 .sides { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 8px 0; }
 .side { display: grid; gap: 6px; align-content: start; background: var(--sea); border-radius: 4px; padding: 10px; }
 .side img { max-width: 100%; max-height: 140px; border-radius: 3px; }
+.chats.tall .name { flex-basis: 100%; }
+.chats.tall button { margin-left: -9px; margin-right: 9px; }

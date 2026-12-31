@@ -5,6 +5,7 @@ import { $, KIND, act, ask, button, call, check, chip, count, ext, fileUrl, h, j
 import { stage, viewOf } from "./viewer.js";
 import { listsTile as playlistsTile, loadLibrary, photosTile, readTile, relatedList, renameMany, savedTile, tagLine } from "./library.js";
 import { bindings, combo, help, keepTile, programsTile, rebuildTile, shortcutsTile, sortTile, storageTile } from "./rules.js";
+import { nearTile } from "./near.js";
 import { syncTile } from "./sync.js";
 import { rescueTile, storageForm, storesTile } from "./stores.js";
 
@@ -53,7 +54,7 @@ function draw() {
     files: () => [filesTile(), previewTile(), movesTile()], trash: () => [trashTile()],
     sources: () => [folderTile(), importTile(), sortTile(S, region)],
     library: () => [photosTile(LIB, region), savedTile(LIB, region), playlistsTile(LIB, region), readTile(LIB, region)],
-    settings: () => [driveTile(), copyTile(), storesTile(S, region, draw), storageTile(S, region), vaultTile(), themeTile(), shortcutsTile(S, region), programsTile(S, region), accountTile()], log: () => [logTile()], health: () => [trafficTile(), integrityTile(), spaceTile(), duplicatesTile(), biggestTile()],
+    settings: () => [driveTile(), copyTile(), storesTile(S, region, draw), storageTile(S, region), nearTile(S, region, { open: reveal }), vaultTile(), themeTile(), shortcutsTile(S, region), programsTile(S, region), accountTile()], log: () => [logTile()], health: () => [trafficTile(), integrityTile(), spaceTile(), duplicatesTile(), biggestTile()],
     safety: () => [backupTile(), syncTile(S, region), keepTile(S, region), listsTile(), rebuildTile(S, region), saveTile(), lockTile(), devicesTile(), accessTile(), rescueTile(S, region, { go })],
   }[mode]();
   if (layout !== mode) {

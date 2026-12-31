@@ -70,6 +70,36 @@ function comic(r) {
   return box;
 }
 
+let joined = "";
+/** The player of this film follows the party that was just joined. */
+export const joinNext = (path) => { joined = path; };
+
+/** Watching together: the one who starts leads, the others follow its play, pause and seek. */
+function together(r, v, extra) {
+  const place = h("span");
+  let timer = 0, quiet = 0;
+  const stop = () => { clearInterval(timer); timer = 0; paint(); };
+  const tell = async (action = "") => {
+    if (!v.isConnected) { stop(); act("party-leave"); return; }
+    if (action && performance.now() < quiet) return;  // our own correction, not the viewer's doing
+    let o;
+    try { o = await call("party-follow", { at: where(v), playing: !v.paused, action }); } catch { return; }
+    if (o.leading) return;
+    if (o.ended) { stop(); toast("Watching together has ended"); return; }
+    quiet = performance.now() + 700;
+    if (o.seek !== null) jump(v, o.seek);
+    v.playbackRate = o.rate;
+    if (o.playing && v.paused) v.play().catch(() => toast("Press play once, so this window may play sound."));
+    if (!o.playing && !v.paused) v.pause();
+  };
+  const start = () => { timer = setInterval(tell, 1000); for (const [event, action] of [["play", "play"], ["pause", "pause"], ["seeked", "seek"]]) v.addEventListener(event, () => timer && tell(action)); paint(); };
+  const paint = () => place.replaceChildren(timer ? button("Leave", async () => { await act("party-leave"); stop(); }) : button("Watch together", async () => {
+    if (await act("party-host", { path: r.path }, "Others on this network can join now, in Settings, Near you")) { start(); tell(v.paused ? "pause" : "play"); }
+  }));
+  if (joined === r.path) { joined = ""; start(); } else paint();
+  extra.append(place);
+}
+
 /** Choose a television or speaker on the local network. */
 async function castTo(r) {
   toast("Looking for players.");
@@ -111,6 +141,7 @@ export function player(r, url, S, big = false, ended = null) {
   const extra = h("div.row", h("label.field", h("span", "Speed"), select([0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((x) => [x, `${x}x`]), 1, (x) => { v.playbackRate = +x; })),
     film && document.pictureInPictureEnabled && button("Small window", () => v.requestPictureInPicture().catch((e) => toast(e.message, true))));
   extra.append(button("Play on a TV", () => castTo(r)));
+  if (film && S.lan.on) together(r, v, extra);
   const facts = h("p.dim"), box = h("div.player", v, extra, big && facts);
   const note = () => { const all = v.whole || v.duration, now = where(v); if (all > 300 && now > 5) call("watched", { path: r.path, at: now > all * 0.95 ? 0 : now, share: true }).catch(() => {}); };
   v.onpause = note;

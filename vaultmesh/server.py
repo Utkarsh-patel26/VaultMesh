@@ -34,6 +34,7 @@ from .dav import Dav, send_file, status_of
 from .engine import Cancelled, Engine
 from .manifest import ManifestError, Node, fold, split_ext
 from .notices import AUDITED
+from .phone import Phone
 from .reader import StoredFile
 
 WEB = Path(__file__).parent / "web"
@@ -124,6 +125,7 @@ class Server:
         app.router.add_post("/api/do/{action}", self.do)
         app.router.add_static("/web", WEB)
         self.app = app
+        self.phone = Phone(engine, self)
         self._runner: web.AppRunner | None = None
 
     @staticmethod
@@ -140,9 +142,11 @@ class Server:
         await site.start()
         self.port = site._server.sockets[0].getsockname()[1]
         self.e.drive.port = self.port
+        await self.phone.tend()
         return self.port
 
     async def stop(self) -> None:
+        await self.phone.stop()
         if self._runner:
             await self._runner.cleanup()
 
@@ -620,6 +624,50 @@ class Server:
             raise ValueError("Connect another storage first.")
         return self.e.fleet
 
+    async def act_phone_pair(self, name="Phone"):
+        """A new key and the QR code that carries it. Shown once."""
+        await self.phone.tend()
+        if self.phone.error:
+            raise ValueError(self.phone.error)
+        self.phone.link("")  # says what is missing before a key is made
+        key, row = access.make(name, True)
+        self.e.config.update(api_keys=[*self.e.config["api_keys"], row | {"phone": True}])
+        link, svg = self.phone.link(key), io.BytesIO()
+        segno.make(link, error="m").save(svg, kind="svg", scale=6, border=2, dark="#000", light="#fff")
+        self.e.emit()
+        return {"link": link, "svg": base64.b64encode(svg.getvalue()).decode()}
+
+    async def act_lan_look(self):
+        self.e._need_ready()
+        await self.e.lan.tend()
+        if self.e.lan.error:
+            raise ValueError(self.e.lan.error)
+
+    async def act_lan_text(self, device, text):
+        await self.e.lan.send_text(device, text)
+
+    async def act_lan_file(self, device, path):
+        await self.e.lan.send_file(device, path)
+
+    async def act_lan_forget(self):
+        self.e.lan.received = []
+        self.e.emit()
+
+    async def act_party_host(self, path):
+        self.e.lan.host(path)
+
+    async def act_party_list(self):
+        return {"rows": await self.e.lan.parties()}
+
+    async def act_party_join(self, device):
+        return {"path": await self.e.lan.join(device)}
+
+    async def act_party_leave(self):
+        self.e.lan.leave()
+
+    async def act_party_follow(self, at, playing, action=""):
+        return await self.e.lan.follow(float(at), bool(playing), str(action))
+
     async def act_sync_add(self, folder, to, folders=None):
         self.e._check_writable()
         return self.e.syncs.add(folder, to, folders)
@@ -839,6 +887,12 @@ class Server:
 
     async def act_settings(self, **values):
         await self.e.configure(values)
+        if "phone" in values:
+            await self.phone.tend()
+            if values["phone"] and self.phone.error:
+                raise ValueError(self.phone.error)
+        if "lan" in values and self.e.status == "ready":
+            self.e.spawn(self.e.lan.tend(), "Could not use the local network")
 
     async def act_autostart(self, on=None):
         from . import autostart

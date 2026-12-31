@@ -1,6 +1,6 @@
 // Rules that run by themselves, keys for other programs, and shortcuts.
 
-import { $, act, ask, button, check, count, h, select, set, showSecret, size, toast, when } from "./kit.js";
+import { $, act, ask, button, check, count, field, h, input, select, set, showSecret, size, toast, when } from "./kit.js";
 
 const DAYS = [[0, "Not at all"], [1, "1 day"], [7, "7 days"], [30, "30 days"], [90, "90 days"], [365, "1 year"], [36500, "For good"]];
 const days = (n) => (DAYS.find(([v]) => v === n)?.[1] || count(n, "day")).toLowerCase();
@@ -13,8 +13,6 @@ function form(title, note, ok, fields, work) {
     h("div.row", h("button.main", ok), h("button.plain", { type: "button", onclick: () => d.close() }, "Cancel"))));
   d.showModal();
 }
-const field = (label, input) => h("label.field", h("span", label), input);
-const input = (value = "", more = {}) => h("input", { value, spellcheck: false, autocomplete: "off", ...more });
 
 export function keepTile(S, region) {
   const s = S.settings;
@@ -87,7 +85,7 @@ export function storageTile(S, region) {
 export function programsTile(S, region) {
   return region("programs", [S.api_keys, S.settings.api_port, S.hooks], () => h("section.tile", h("div.pad", h("h1", "Other programs"),
     h("p.dim", "Programs on this computer can use your files through a local address with a key. It cannot be reached from the network. The guide is docs/API.md."),
-    S.api_keys.length > 0 && h("div.chats", S.api_keys.map((k) => h("div.chat", h("span.name", k.name, h("small", `${k.write ? "Can change files" : "Can only read"}, made ${when(k.at)}`)),
+    S.api_keys.some((k) => !k.phone) && h("div.chats", S.api_keys.filter((k) => !k.phone).map((k) => h("div.chat", h("span.name", k.name, h("small", `${k.write ? "Can change files" : "Can only read"}, made ${when(k.at)}`)),
       button("Remove", () => act("drop-key", { id: k.id }, "The key no longer works"), "plain")))),
     h("div.row", button("Make a key", () => {
       const name = input("", { placeholder: "Which program is it for?" });
