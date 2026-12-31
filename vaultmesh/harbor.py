@@ -108,7 +108,7 @@ class Harbor:
         away: dict[str, dict[int, set]] = defaultdict(lambda: defaultdict(set))  # chat -> message -> files using it
         for n in self.m.subtree(self.m.by_id(fid)):
             for p in n.parts:
-                if p["c"] != chat and p.get("o"):
+                if p["c"] != chat and p.get("o") and ":" not in p["c"]:  # what is in another storage stays there
                     away[p["c"]][p["m"]].add(n.id)
         for src, users in away.items():
             items = list(users.items())
@@ -195,10 +195,14 @@ class Harbor:
                 self.e.log(f"Could not check a chat: {e}")
                 continue
             missing = [m for m in ids if m not in alive]
+            if ":" in chat and len(missing) == len(ids):
+                continue  # an empty disk at the same place, more likely than every file deleted
             if len(missing) > 10 and len(missing) * 2 > len(ids):
                 self.e.log(f"{len(missing)} of {len(ids)} stored messages look missing in one chat. "
                            "Nothing was removed from the drive; check that chat on Telegram.")
                 continue
+            if self.e.fleet:
+                missing = [m for m in missing if not await self.e.fleet.heal((chat, m))]
             self.e.cargo.index.drop({(chat, m) for m in missing})
             for nid in {n for m in missing for n in msgs[m]}:
                 node = self.m.by_id(nid)

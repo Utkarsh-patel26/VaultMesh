@@ -248,3 +248,9 @@ span.up::before, span.down::before { content: ""; width: 12px; height: 3px; back
 span.down::before { background: var(--videos); }
 .comic { display: grid; gap: 6px; justify-items: center; align-content: start; }
 .view .comic img { max-height: none; min-height: 60px; }
+
+/* storages and rescue */
+.choices { display: grid; gap: 8px; justify-items: start; margin: 12px 0; }
+.steps { display: grid; gap: 14px; padding-left: 1.4em; margin: 12px 0 18px; max-width: 62ch; }
+.steps p { margin: 0 0 6px; }
+.checks { display: grid; gap: 6px; margin: 10px 0; }

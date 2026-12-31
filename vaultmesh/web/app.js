@@ -5,6 +5,7 @@ import { $, KIND, act, ask, button, call, check, chip, count, ext, fileUrl, h, j
 import { stage, viewOf } from "./viewer.js";
 import { listsTile as playlistsTile, loadLibrary, photosTile, readTile, relatedList, renameMany, savedTile, tagLine } from "./library.js";
 import { bindings, combo, help, keepTile, programsTile, rebuildTile, shortcutsTile, sortTile, storageTile } from "./rules.js";
+import { rescueTile, storageForm, storesTile } from "./stores.js";
 
 // ---------------------------------------------------------------- state
 
@@ -51,8 +52,8 @@ function draw() {
     files: () => [filesTile(), previewTile(), movesTile()], trash: () => [trashTile()],
     sources: () => [folderTile(), importTile(), sortTile(S, region)],
     library: () => [photosTile(LIB, region), savedTile(LIB, region), playlistsTile(LIB, region), readTile(LIB, region)],
-    settings: () => [driveTile(), copyTile(), storageTile(S, region), vaultTile(), themeTile(), shortcutsTile(S, region), programsTile(S, region), accountTile()], log: () => [logTile()], health: () => [trafficTile(), integrityTile(), spaceTile(), duplicatesTile(), biggestTile()],
-    safety: () => [backupTile(), keepTile(S, region), listsTile(), rebuildTile(S, region), saveTile(), lockTile(), devicesTile(), accessTile()],
+    settings: () => [driveTile(), copyTile(), storesTile(S, region, draw), storageTile(S, region), vaultTile(), themeTile(), shortcutsTile(S, region), programsTile(S, region), accountTile()], log: () => [logTile()], health: () => [trafficTile(), integrityTile(), spaceTile(), duplicatesTile(), biggestTile()],
+    safety: () => [backupTile(), keepTile(S, region), listsTile(), rebuildTile(S, region), saveTile(), lockTile(), devicesTile(), accessTile(), rescueTile(S, region, { go })],
   }[mode]();
   if (layout !== mode) {
     layout = mode;
@@ -190,21 +191,8 @@ function loginTile() {
   });
 }
 
-async function otherStorage() {
-  const names = S.providers, pick = h("select", names.map((n) => h("option", { value: n.name }, n.label)));
-  const where = h("input", { spellcheck: false, autocomplete: "off" }), hint = h("span"), d = $("#ask");
-  const say = () => { hint.textContent = { folder: "Full path of the folder", rclone: "Remote and folder, like mybucket:vaultmesh" }[pick.value] || "Options as JSON, or nothing"; };
-  pick.onchange = say;
-  say();
-  d.onclose = null;
-  d.replaceChildren(h("form.pad", { onsubmit: async (e) => {
-    e.preventDefault();
-    let options = { folder: { path: where.value }, rclone: { remote: where.value } }[pick.value];
-    try { options ??= JSON.parse(where.value || "{}"); } catch { return toast("Those options are not valid JSON.", true); }
-    if (await act("use-provider", { name: pick.value, options })) d.close();
-  } }, h("h2", "Store files somewhere else"), h("p.dim", "Instead of Telegram, use a folder, a network disk, or a cloud set up in rclone. Folder channels, imports and other computers need Telegram."),
-    h("label.field", h("span", "Storage"), pick), h("label.field", hint, where), h("div.row", h("button.main", "Use it"), h("button.plain", { type: "button", onclick: () => d.close() }, "Cancel"))));
-  d.showModal();
+function otherStorage() {
+  storageForm(S.providers, { title: "Store files somewhere else", text: "Instead of Telegram, use a folder, a network disk, or a cloud set up in rclone. Folder channels, imports and other computers need Telegram.", ok: "Use it" }, (name, options) => act("use-provider", { name, options }));
 }
 
 function lockedTile() {

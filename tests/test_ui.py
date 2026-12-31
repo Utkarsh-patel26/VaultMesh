@@ -493,3 +493,30 @@ async def test_outside_things(page, tmp_path):
     await page.click("dialog button.main")
     await page.wait_for_selector(".chat >> text=example.com/notice")
     await shot(page, "settings-outside")
+
+
+async def test_storages(page, tmp_path):
+    e = page.engine
+    e._due["fleet"] = float("inf")
+    await page.keyboard.press("4")
+    for i, name in enumerate(("Black disk", "Home server", "Office cloud")):
+        await page.click("text=Connect a storage")
+        await page.fill("dialog input >> nth=0", str(tmp_path / f"disk-{i}"))
+        await page.fill("dialog input >> nth=1", name)
+        await page.click("dialog button.main")
+        await page.wait_for_selector(f".chat .name >> text={name}")
+    await page.click("text=Protect files with copies")
+    await shot(page, "storages-protect")
+    await page.click("dialog button.main")
+    await page.wait_for_selector("text=Every file has a copy in Black disk, Home server, Office cloud.")
+    await shot(page, "storages")
+    await e.fleet.tend()
+    assert not e.fleet.lacking()
+    await page.wait_for_selector("text=Every file has a copy in Black disk, Home server, Office cloud.")
+    await page.keyboard.press("7")
+    await page.click("section:has(h1:text('Something went wrong?')) button.main")
+    await page.click("text=The Telegram account is gone")
+    await page.wait_for_selector(".steps li")
+    await shot(page, "rescue")
+    await page.click("text=Choose the storage")
+    await page.wait_for_selector("dialog >> text=Passphrase of the vault")

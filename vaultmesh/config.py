@@ -20,7 +20,7 @@ DEFAULTS = {
     "up_limit_kb": 0, "down_limit_kb": 0, "scrub_mb_day": 100,
     "lock_minutes": 0, "lock_with_screen": False, "list_backups": 30, "backups": [], "backup_minutes": 15,
     "part_mb": 512, "share_blocks": True, "hours_from": "", "hours_to": "",
-    "restore_days": 0, "api_keys": [], "api_port": 0, "shortcuts": {}, "provider": None, "read_files": False,
+    "restore_days": 0, "api_keys": [], "api_port": 0, "shortcuts": {}, "provider": None, "stores": {}, "syncs": [], "read_files": False,
     "pause_metered": True, "pause_battery": 20, "hooks": [], "hook_secret": None, "audit_head": "", "send_menu": False,
 }
 

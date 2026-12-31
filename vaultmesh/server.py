@@ -14,7 +14,19 @@ from pathlib import Path
 import segno
 from aiohttp import WSMsgType, web
 
-from . import access, clipboard, comics, documents, metrics, query, report, retention, sorter, tools
+from . import (
+    access,
+    clipboard,
+    comics,
+    documents,
+    metrics,
+    providers,
+    query,
+    report,
+    retention,
+    sorter,
+    tools,
+)
 from .backup import suggested
 from .cargo import Locked
 from .carrier import Gone
@@ -83,6 +95,7 @@ class Server:
         app.router.add_route("*", "/dav/{path:.*}", dav.handle)
         app.router.add_get("/", self.index)
         app.router.add_get("/api/live", self.live)
+        app.router.add_get("/api/stores", self.stores)
         app.router.add_get("/api/list", self.list)
         app.router.add_get("/api/state", self.state)
         app.router.add_get("/api/metrics", self.metrics)
@@ -570,6 +583,66 @@ class Server:
 
     async def act_use_provider(self, name, options):
         await self.e.use_provider(name, dict(options))
+
+    async def stores(self, request):
+        self.e._need_ready()
+        fleet = self.e.fleet
+        return web.json_response({"kinds": providers.names(self.e.config.root)} | (fleet.view() if fleet else {"rows": []}))
+
+    def _fleet(self):
+        if not self.e.fleet:
+            raise ValueError("Connect another storage first.")
+        return self.e.fleet
+
+    async def act_sync_add(self, folder, to, folders=None):
+        self.e._check_writable()
+        return self.e.syncs.add(folder, to, folders)
+
+    async def act_sync_drop(self, id):
+        self.e.syncs.drop(id)
+
+    async def act_sync_choose(self, id, folders=None):
+        self.e.syncs.choose(id, folders)
+
+    async def act_sync_now(self, id, sure=False):
+        return await self.e.syncs.run(id, bool(sure))
+
+    async def act_conflict(self, id, keep):
+        await self.e.syncs.settle(id, keep)
+
+    async def act_store_add(self, name, options, label=""):
+        self.e._check_writable()
+        self.e._gather(force=True)
+        await self.e.fleet.add(name, dict(options), str(label))
+        self.e.emit()
+
+    async def act_store_drop(self, id):
+        self.e._check_writable()
+        await self._fleet().drop(id)
+
+    async def act_store_copies(self, mode, to=(), parity=1):
+        self.e._check_writable()
+        self._fleet().set_policy(mode, list(to), int(parity))
+        self.e._due["fleet"] = 0
+
+    async def act_store_place(self, folder="", to=""):
+        self.e._check_writable()
+        self._fleet().set_place(folder, to)
+
+    async def act_store_move(self, src="", dst="", stop=False):
+        self.e._check_writable()
+        if stop:
+            self.m.set_local("migrate", None)
+        else:
+            self._fleet().migrate(src, dst)
+            self.e._due["fleet"] = 0
+
+    async def act_store_repair(self):
+        self.e._check_writable()
+        return await self._fleet().heal_all()
+
+    async def act_store_recover(self, id, passphrase=""):
+        return await self._fleet().recover(id, passphrase)
 
     async def act_folder_as_of(self, path, when):
         return self.e.history.folder_as_of(path, float(when))

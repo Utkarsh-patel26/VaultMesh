@@ -547,6 +547,9 @@ class Manifest:
             raise ValueError("This copy was written by an incompatible version.")
         then = {n.id: n for n in map(self._node, data["nodes"]) if not n.dead}
         used, missing = self.live_refs() | alive, []
+        now_at = {upload_id(p): p for n in self.stored() for p in n.parts}  # the same bytes may be in another message by now
+        for n in then.values():
+            n.parts = [p | {k: q[k] for k in ("c", "m", "o", "u") if k in q} if ref(p) not in used and (q := now_at.get(upload_id(p))) else p for p in n.parts]
         for n in list(then.values()):
             if any(p.get("o") and ref(p) not in used for p in n.parts):
                 missing.append(n.name)

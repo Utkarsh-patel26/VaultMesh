@@ -27,6 +27,7 @@ from .caster import Caster
 from .config import Config
 from .database import Unreadable
 from .drive import Drive
+from .fleet import Fleet
 from .guard import Frozen, Surge, looks_encrypted, sampled, secret_in, suspicious_rename
 from .harbor import Harbor
 from .history import History
@@ -36,6 +37,8 @@ from .notices import Notices
 from .offline import Offline
 from .reader import StoredFile
 from .session import screen_locked
+from .sync import EVERY as SYNC_EVERY
+from .sync import Syncs
 
 MAGIC = b"STOW1\n"
 PULL_EVERY = 60
@@ -101,6 +104,7 @@ class Engine:
         self.power: dict = {}
         self.shelf = media.Shelf(self.config.cache_root / "shelf", self._disk_key())
         self.backups = Backups(self)
+        self.syncs = Syncs(self)
         self.paused = False          # every upload waits
         self.touched = time.monotonic()
         self._screen_seen = 0.0
@@ -203,6 +207,7 @@ class Engine:
             "paused": self.paused, "recovery": bool((self._vault() or {}).get("recovery")),
             "offline_files": {"busy": self.offline_files.busy, "bytes": self.offline_files.held, "count": len(self.offline_files.pins())},
             "backups": {"rows": self.backups.rows(), "running": self.backups.running},
+            "syncs": self.syncs.view(),
             "searches": [{"id": i} | r for i, r in self.manifest.shared_prefix("find:").items()],
             "playlists": [{"id": i, "name": r["name"], "count": len(r["ids"])} for i, r in self.manifest.shared_prefix("play:").items()],
             "reading": self.library.left, "speeds": list(self.notices.speeds), "power": self.power, "waits": self.waits(), "cast": self.caster.now,
@@ -210,6 +215,7 @@ class Engine:
             "keep_rules": [{"id": i} | r for i, r in self.manifest.shared_prefix("keep:").items()],
             "sort_rules": [{"id": i} | r for i, r in self.manifest.shared_prefix("sort:").items()],
             "api_keys": [{k: v for k, v in key.items() if k != "hash"} for key in c["api_keys"]],
+            "stores": self.fleet.brief() if self.fleet and self.status == "ready" else None,
             "alerts": self.manifest.local("alerts", []), "frozen": len(self.frozen),
             "health": {"at": self.manifest.local("scrubbed_at"), "checked": len(self.manifest.local("checked", {}))},
             "imports": {"running": self.importing, "at": self.manifest.local("imported_at"),
@@ -407,10 +413,12 @@ class Engine:
             hold = await self.carrier.open_hold(self.config["hold"])
             self.config.update(hold=hold)
             self.manifest.set_local("user", self.user)
+        self._gather()
         self.cargo = Cargo(self.carrier, self.cache, self._master, self._key)
         self.cargo.part_size = self.config["part_mb"] << 20
         self._reindex()
-        self.cargo.offline, self.cargo.reachable = self.offline_files, lambda: not self.offline
+        self.cargo.offline = self.offline_files
+        self.cargo.reachable = lambda chat, msg: self.fleet.readable(chat, msg) if self.fleet else not self.offline
         self._set_limits()
         self._check_lock()
         try:
@@ -427,13 +435,30 @@ class Engine:
         now = time.monotonic()
         self._due = {"pull": now + PULL_EVERY, "tend": now + 10, "check": now + 300, "sweep": now + 60, "push": now + 2,
                      "scrub": now + 600, "lists": now + 120, "keep": now + 20, "lock": now + WATCH_LOCK,
-                     "reseal": now + 60, "sort": now + SORT_EVERY, "read": now + 20, "power": now + 3, "day": now + 60, "resume": now + 5}
+                     "reseal": now + 60, "sort": now + SORT_EVERY, "read": now + 20, "power": now + 3, "day": now + 60, "fleet": now + 8, "sync": now + 12, "resume": now + 5}
         if self.offline:
             self._due["pull"] = now + RETRY_OFFLINE
         self.touched = time.monotonic()
         self._chores = asyncio.create_task(self._run_chores())
         if self.config["auto_mount"] and not self.demo and self.drive.ready():
             self.spawn(self.drive.mount(), "Could not mount the drive")
+
+    @property
+    def fleet(self) -> Fleet | None:
+        return self.carrier if isinstance(self.carrier, Fleet) else None
+
+    def _gather(self, force: bool = False) -> None:
+        """Look after several storages as soon as there is more than one, here or on another computer."""
+        if not self.fleet and self.carrier and (force or self.config["stores"] or self.manifest.shared_prefix("store:")):
+            self.carrier = Fleet(self, self.carrier)
+            if self.cargo:
+                self.cargo.carrier = self.carrier
+            if self.config["stores"]:
+                self.spawn(self.fleet.connect(), "Could not open the other storages")
+
+    async def _tend_fleet(self) -> None:
+        if self.fleet:
+            await self.fleet.tend()
 
     def _reindex(self) -> None:
         """Learn which blocks are stored. Trash counts: its messages stay until they are swept."""
@@ -449,7 +474,7 @@ class Engine:
             await self.exchange()  # raises if the file list cannot be saved, before anything is erased
         await self._stop_work(close=False)
         await self.offline_files.clear()
-        self.config.update(backups=[])
+        self.config.update(backups=[], syncs=[])
         shutil.rmtree(self.history.folder, ignore_errors=True)
         if self.carrier and hasattr(self.carrier, "sign_out"):
             await self.carrier.sign_out()
@@ -459,7 +484,7 @@ class Engine:
         self.library.clear()
         self.manifest.wipe()
         self.cache.clear()
-        self.config.update(session=None, account=None, hold=None, master_key=None, seal_uploads=False, provider=None)
+        self.config.update(session=None, account=None, hold=None, master_key=None, seal_uploads=False, provider=None, stores={})
         self.status, self.user, self.locked, self._foreign_vault = "signed-out", None, False, None
         self.log("Signed out. Your files stay on Telegram.")
 
@@ -729,6 +754,19 @@ class Engine:
             body = sealing.seal_blob(self._master(), body)
         return MAGIC + json.dumps({"sealed": bool(vault), "vault": vault}).encode() + b"\n" + body
 
+    def open_list(self, raw: bytes, passphrase: str) -> tuple[dict, bytes | None]:
+        """Read a list that may belong to another account, with the passphrase of its vault. Slow, so not on the loop."""
+        if not raw.startswith(MAGIC):
+            raise ValueError("The saved file list is not in a format this version understands.")
+        head, _, body = raw[len(MAGIC):].partition(b"\n")
+        info, master = json.loads(head), None
+        if info["sealed"]:
+            if not passphrase:
+                raise ValueError("The list is sealed. Enter the passphrase of its vault.")
+            master = sealing.unwrap(info["vault"], passphrase)
+            body = sealing.open_blob(master, body)
+        return json.loads(gzip.decompress(body)), master
+
     def _unpack(self, raw: bytes) -> dict | None:
         """None when it is sealed and we cannot open it."""
         if not raw.startswith(MAGIC):
@@ -776,6 +814,7 @@ class Engine:
             self.manifest.set_local("snapshot", msg)
             self.manifest.set_local("merged", [*self.manifest.local("merged", []), msg])
             if changed:
+                self._gather()
                 self.revision += 1
                 self._reindex()
                 self.log("Changes from another computer arrived.")
@@ -799,7 +838,8 @@ class Engine:
             if not only_look and self.manifest.files():
                 self.history.save(always=True)
             known, found, skipped, lost = self.manifest.every_ref(), 0, 0, []
-            chats = ["hold", *(c.chat for c in await self.carrier.chats() if c.kind == "channel" and c.mine and c.private)]
+            chats = ["hold", *(c.chat for c in await self.carrier.chats() if c.kind == "channel" and c.mine and c.private),
+                     *(f"{s}:hold" for s in (self.fleet.stores if self.fleet else {}) if s != "main")]
             for chat in chats:
                 async for path, size, parts, mtime in rebuild.files(self.cargo, chat, masters, known):
                     ids = {p["m"] for p in parts}
@@ -880,8 +920,10 @@ class Engine:
                 "sort": (self._sort, SORT_EVERY, "Could not sort files"),
                 "keep": (self.offline_files.tend, OFFLINE_EVERY, "Could not keep files on this computer"),
                 "resume": (self._resume_copy, 0, "Could not continue saving files"),
+                "fleet": (self._tend_fleet, 60, "Could not look after the other storages"),
+                "sync": (self.syncs.tend, SYNC_EVERY, "Could not sync a folder"),
                 "lock": (self._watch_lock, WATCH_LOCK, "Could not lock the vault")}
-        apart = {"read", "power", "keep", "lock", "lists", "reseal"}  # may take long, or must not wait for something that does
+        apart = {"read", "power", "keep", "lock", "lists", "reseal", "fleet", "sync"}  # may take long, or must not wait for something that does
         while True:
             await asyncio.sleep(1)
             now = time.monotonic()
@@ -1028,7 +1070,7 @@ class Engine:
                       level: int = 0, background: bool = False):
         """Store a file at `path`. It appears on the drive only once Telegram has all of it."""
         self._check_writable()
-        if self.offline and total != 0:
+        if self.offline and total != 0 and not (self.fleet and self.fleet.place(path, total) != "hold"):
             raise OSError(NO_INTERNET)
         self.touched = time.monotonic()
         path = "/" + "/".join(split(path))
@@ -1055,6 +1097,8 @@ class Engine:
 
         async def work() -> list[dict]:
             chat = await self.harbor.chat_for(path)
+            if chat == "hold" and self.fleet:
+                chat = self.fleet.place(path, total)
             return await self.cargo.stow(self._paced(sampled(source, head), t), total, path, chat, self.config["seal_uploads"], progress,
                                          mtime=mtime or time.time(), share=self.config["share_blocks"], held=t.held,
                                          landed=lambda parts: self._land(t.id, path, parts))
@@ -1236,6 +1280,8 @@ class Engine:
             ok = await self.cargo.verify(part)
         except Gone:
             ok = False
+        if ok is False and self.fleet and await self.fleet.heal((part["c"], part["m"])):
+            ok = True
         if ok is not None:
             seen = self.manifest.local("checked", {})
             seen[_mark(part)] = time.time()

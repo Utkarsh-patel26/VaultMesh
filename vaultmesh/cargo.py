@@ -162,7 +162,7 @@ class Cargo:
         self._warming: set[asyncio.Task] = set()
         self.up, self.down = Throttle(), Throttle()
         self.offline = None  # files kept on this computer, see offline.py
-        self.reachable = lambda: True
+        self.reachable = lambda chat, msg: True
         self.part_size = 0            # largest message, 0: PART
         self.index = chunks.Index()
         self._grown: OrderedDict[tuple, bytes] = OrderedDict()
@@ -275,7 +275,7 @@ class Cargo:
                     if self.offline and (data := await self.offline.block(part, index)) is not None:
                         self.cache.add(key, data, on_disk=False)
                         return data
-                    if not self.reachable():
+                    if not self.reachable(part["c"], part["m"]):
                         raise OSError(errno.ENETDOWN, NO_INTERNET)
                     await self.down.wait(BLOCK)
                     data = await self.carrier.block(*key)
