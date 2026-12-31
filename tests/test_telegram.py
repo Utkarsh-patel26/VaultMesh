@@ -177,3 +177,12 @@ async def test_uploads_work_without_extra_connections(tg):
     data = bytes(range(256)) * 50_000
     msg = await tg.put("hold", "f", "", len(data), stream(data))
     assert tg.client.msgs[msg].data == data
+
+
+async def test_waits_for_free_accounts_do_not_lose_the_file(tg):
+    """Telegram slows accounts without Premium with another error than its usual wait, for uploads and downloads."""
+    data = random.Random(3).randbytes(T.SMALL + BLOCK)
+    tg.client.trouble = [errors.FloodPremiumWaitError(None, capture=1) for _ in range(3)]
+    m = await tg.put("hold", "a.bin", "", len(data), stream(data))
+    assert tg.client.msgs[m.id if hasattr(m, "id") else m].data == data
+    assert tg.width < T.PARALLEL_UPLOADS and tg._blocked_until == 0.0  # slower, and nothing else has to stand still

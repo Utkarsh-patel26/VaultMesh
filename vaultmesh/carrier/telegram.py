@@ -109,6 +109,12 @@ class TelegramCarrier:
                     raise OSError(f"Telegram asks to wait {e.seconds // 60} more minutes. Try again later.") from e
                 self._blocked_until = max(self._blocked_until, time.monotonic() + e.seconds + 1)
                 self.on_wait(e.seconds)
+            except errors.FloodPremiumWaitError as e:  # not a FloodWaitError; the brake for accounts without Premium, for this piece only
+                self._narrow()
+                waited += e.seconds
+                if waited > MAX_FLOOD_WAIT:
+                    raise OSError(f"Telegram asks to wait {e.seconds // 60} more minutes. Try again later.") from e
+                await asyncio.sleep(e.seconds + random.random())
             except DEAD_SESSION as e:
                 raise SignedOut("Telegram ended this session.") from e
             except HICCUPS:
