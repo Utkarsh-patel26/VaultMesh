@@ -28,6 +28,7 @@ CAPACITY = 1 << 50       # what Explorer shows as the size of the drive
 IN_MEMORY = 64 << 20     # files up to this size can be edited in place; larger ones can only be written front to back
 EARLY = 64 << 20         # the most that may arrive ahead of a missing block
 PREFETCH = 8 << 20
+OPENED = 4 << 20          # reading this much counts as opening a file
 WRITES = os.O_WRONLY | os.O_RDWR
 WINDOWS = os.name == "nt"
 ASIDE = "/.fuse_hidden"    # libfuse renames a deleted file to this while a program still has it open
@@ -210,6 +211,8 @@ class Draft:
                 finally:
                     self.saving = False
             self.dirty = False
+            if self.mtime and abs(self.node.mtime - self.mtime) > 0.001:  # the date came after the upload had begun
+                self.node = self.files.call(self.files.m.touch, self.path, self.mtime)
 
     def abandon(self) -> None:
         if self.upload:
@@ -267,6 +270,7 @@ class Files:
         self.drafts: dict[str, Draft] = {}
         self.open_files: dict[int, tuple] = {}   # number -> (draft or None, node or None)
         self.reading: dict[int, int] = {}        # number -> where the last read ended
+        self.amount: dict[int, int] = {}         # number -> bytes read
         self.copies_out = CopiesOut()
         self.aside: dict[str, object] = {}       # deleted files that are still open, by the name libfuse gave them
         self._numbers = itertools.count(1)
@@ -337,6 +341,8 @@ class Files:
                 "st_mtime": t, "st_ctime": t, "st_atime": t, "st_birthtime": t, **OWNER}
 
     def getattr(self, path, fh=None):
+        if self.e.locked and path != "/" and fold(path) not in self.drafts:  # a locked vault does not show names either
+            raise fail(errno.ENOENT)
         if (d := self.drafts.get(fold(path))) and not d.gone and (d.dirty or d.node):
             return self._attributes(False, d.size, d.mtime or (d.node.mtime if d.node else time.time()))
         n = self.aside.get(path) or self.call(self.m.find, path)
@@ -345,6 +351,8 @@ class Files:
         return self._attributes(n.is_dir, n.size, n.mtime)
 
     def readdir(self, path, fh):
+        if self.e.locked:
+            return [".", ".."]
         names = {fold(n.name): n.name for n in self.call(lambda: self.m.children(self.m.need(path).id))}
         for d in list(self.drafts.values()):
             head, _, name = d.path.rpartition("/")
@@ -484,6 +492,7 @@ class Files:
         end = min(offset + size, node.size)
         near = abs(offset - self.reading.get(fh, 0)) <= PREFETCH
         self.reading[fh] = max(end, 0)
+        self.amount[fh] = self.amount.get(fh, 0) + max(end - offset, 0)
 
         async def get():
             if near and offset:
@@ -495,8 +504,8 @@ class Files:
         """Outside Windows a program hears about problems only here, when it closes the file, and `mv` deletes the
         original right after. An empty file waits for `release`: a shell closes its copy before anything is written."""
         draft, _ = self.open_files[fh]
-        if WINDOWS or draft is None or draft.lost or draft.gone or not draft.size:
-            return
+        if WINDOWS or draft is None or draft.lost or draft.gone or not draft.size or draft.front != draft.size:
+            return  # with a gap, blocks are still on their way, as happens on macOS
         try:
             draft.save()
         except BaseException:
@@ -508,8 +517,11 @@ class Files:
         pass
 
     def release(self, path, fh):
-        draft, _ = self.open_files.pop(fh)
+        draft, node = self.open_files.pop(fh)
         self.reading.pop(fh, None)
+        got = self.amount.pop(fh, 0)
+        if node and got >= min(node.size, OPENED) > 0:  # more than Explorer reads for an icon
+            self.loop.call_soon_threadsafe(self.m.opened, node.id)
         if draft is None:
             return
         with draft.lock:
@@ -559,13 +571,13 @@ def _choose_library() -> None:
 def detach(target: str) -> None:
     """Take a folder off the file system even when a program still uses it. Blocking: never call it from the engine's loop."""
     if sys.platform == "darwin":
-        tries = [["umount", target], ["diskutil", "unmount", "force", target]]
+        tries = [["umount", target], ["umount", "-f", target], ["diskutil", "unmount", "force", target]]
     else:
         tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
         tries = [[tool, "-u", target], [tool, "-uz", target]]
     for command in tries:
         try:
-            if subprocess.run(command, capture_output=True, timeout=10).returncode == 0:
+            if subprocess.run(command, capture_output=True, timeout=4).returncode == 0:
                 return
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -605,7 +617,13 @@ class Mount:
             import ctypes
 
             import mfusepy
+            if sys.platform == "darwin":  # umount there may ask the drive something, so the drive must still answer
+                await asyncio.to_thread(detach, self.target)
+                await asyncio.to_thread(self.thread.join, 2)
+                if not self.alive:
+                    return
             await asyncio.to_thread(mfusepy._libfuse.fuse_exit, ctypes.c_void_p(self.files.session))
             if not WINDOWS:  # the request loop notices only when something wakes it
                 await asyncio.to_thread(detach, self.target)
-        await asyncio.to_thread(self.thread.join, 15)
+        # Elsewhere the folder is gone by now, and a thread that has not noticed must not hold up quitting.
+        await asyncio.to_thread(self.thread.join, 15 if WINDOWS else 5)

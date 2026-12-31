@@ -143,6 +143,9 @@ kbd { font: inherit; font-size: 13px; border: 1px solid var(--rail); border-radi
 /* side tiles */
 .view { flex: 1; display: grid; place-items: center; background: var(--sea); margin: 0 12px; border-radius: 4px; overflow: hidden; min-height: 0; }
 .view img, .view video { max-width: 100%; max-height: 100%; object-fit: contain; }
+.view .player { display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; }
+.view .player video { flex: 1; min-height: 0; width: 100%; }
+.view .player .row { padding: 8px; align-items: end; }
 .view audio { width: calc(100% - 24px); }
 .view iframe { width: 100%; height: 100%; border: 0; background: #fff; }
 .view pre { place-self: stretch; margin: 0; padding: 12px; overflow: auto; font: 13px/1.5 "Cascadia Mono", Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -163,6 +166,8 @@ kbd { font: inherit; font-size: 13px; border: 1px solid var(--rail); border-radi
 .swatch i { width: 14px; }
 .chats { max-height: 380px; overflow: auto; display: grid; gap: 2px; }
 .chat { display: flex; gap: 10px; align-items: center; padding: 5px 4px; }
+.chat .name small { display: block; color: var(--dim); font-size: 14px; overflow: hidden; text-overflow: ellipsis; }
+.chat .name small.bad { color: var(--signal); }
 .chat .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .log { flex: 1; overflow: auto; padding: 14px 18px; font: 13.5px/1.6 "Cascadia Mono", Consolas, monospace; user-select: text; }
 .log div { display: grid; grid-template-columns: 84px 1fr; gap: 8px; }

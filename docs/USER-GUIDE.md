@@ -3,12 +3,13 @@
 ## Signing in
 
 1. **App key.** Create one at <https://my.telegram.org/apps> under API development tools. Use your own; never
-   the key of an official Telegram app. It is stored encrypted with your Windows account.
+   the key of an official Telegram app. On Windows it is stored
+   encrypted with your Windows account; on Linux and macOS in a file only your account can read.
 2. **QR code or phone number.** If your account has two-step verification, VaultMesh asks for that password too.
 3. VaultMesh creates a private channel named *VaultMesh* and keeps your files there. Do not delete messages in it.
 
-The sign-in is remembered. Without internet, VaultMesh keeps trying and does not forget you. To revoke a
-lost computer, open Telegram on your phone, then Settings, Devices.
+The sign-in is remembered. Without internet, VaultMesh still opens, shows your files, and keeps trying to
+connect. To sign out a lost computer, use Safety, Devices.
 
 ## Workspaces
 
@@ -22,6 +23,7 @@ Press the number to switch.
 | 4 | Settings | Drive, copying, vault, colours, account |
 | 5 | Log | What happened, newest first |
 | 6 | Health | Integrity checks, duplicates, biggest files |
+| 7 | Safety | Folder backup, earlier file lists, saving everything, vault lock, devices |
 
 In Files, the coloured blocks are the **stowage plan**: every item in the folder, bigger for bigger files,
 coloured by kind. Click to select, double-click to open.
@@ -47,15 +49,49 @@ row onto a folder to move it. Uploading a name that exists keeps both.
 
 Combine words with `kind:photos` (videos, music, documents, programs, archives), `ext:pdf,docx`, `size>10mb`,
 `size<1gb`, `after:2026-01-31`, `before:2026-02-28`, `sealed:no` and `in:/Folder`.
+`is:recent`, `is:frequent` and `is:forgotten` (over 50 MB, not opened here for 90 days) use what this computer remembers
+about opened files.
+
+### Films
+
+The preview pane plays what the browser engine can play. Subtitles named like the film (`Film.srt`, `Film.en.srt`, `.vtt`) in
+the same folder are offered. *Continue at* returns to where you stopped, also on another computer. *Small window* keeps
+the picture above other programs. For other formats, open the film from the drive with a player such as VLC.
+
+### Transfers
+
+*Pause* holds one transfer, *Pause uploads* holds all uploads, also those of the drive. *First* makes the other uploads wait. A
+program that is copying to the drive waits as well, and may give up after a long pause.
 
 ### Earlier versions
 
 Select a file to see its earlier versions in the preview pane. *Bring back* swaps one in; the current contents
 become a version. Versions expire together with the trash.
 
+## Safety
+
+- **Back up folders.** New and changed files of chosen folders are copied to `/Backup/<computer>/<folder>`. Deleting the original
+  never deletes the copy. Changed files keep their earlier versions as long as the trash does. Build output, `node_modules`
+  and temporary files are left out. A `.driveignore` file leaves out more, with the rules of `.gitignore`.
+- **Go back in time.** A copy of the file list is kept on this computer each day. Going back moves everything to where it was.
+  Files added since go to the trash. Files already emptied from the trash cannot return.
+- **Copies on this computer.** *Save everything to a folder* writes ordinary files, for example to a USB disk. Running it
+  again adds what is missing.
+- **Vault lock.** After some time without use, or together with the screen. A locked drive looks empty. The **recovery key**
+  opens the vault when the passphrase is forgotten; keep it on paper.
+- **Devices** lists everything signed in to your Telegram account. Telegram allows signing others out only 24 hours after
+  signing in here.
+
+**Keep offline** in the preview pane stores a file or a whole folder on this computer. It opens without internet and uses disk
+space. Other files, uploads and deletions wait until Telegram is reachable again.
+
 ## The drive
 
-Needs WinFsp; Settings, Drive offers it when it is missing. Copying to disk first also needs rclone. You choose the letter and the
+**Linux and macOS:** the drive is a folder, `Personal Storage` in your home folder unless you choose another in Settings, Drive.
+Linux needs `fuse3`; macOS needs FUSE-T. "Start when I sign in" works on all three. Some Linux desktops show no tray icons; start
+VaultMesh again to get its window back.
+
+**Windows:** needs WinFsp; Settings, Drive offers it when it is missing. Copying to disk first also needs rclone. You choose the letter and the
 name shown in Explorer. If the letter is taken, another one is used that time.
 
 Copy and paste between it and any other folder. Files appear whole and at their full size, however many pieces
@@ -77,7 +113,7 @@ Closing the window leaves VaultMesh in the tray and the drive mounted. Quit from
 Settings, Vault, *Create vault*. From then on uploads are sealed: Telegram stores scrambled bytes under random
 names, sizes are rounded, and the saved file list is sealed too. Files uploaded earlier stay as they were.
 
-- **Nobody can recover the passphrase.** Write it down.
+- **Nobody can recover the passphrase.** Write it down, or make a recovery key in Safety.
 - Another computer asks for it once, then remembers the key.
 - Changing the passphrase does not re-upload anything.
 - Sealed files do not open in the Telegram app.
@@ -137,6 +173,9 @@ vaultmesh check                find files whose messages were deleted on Telegra
 
 ## Troubleshooting
 
+*Save a report for troubleshooting* in the command palette (Ctrl K) writes a text without file names, keys or personal
+details.
+
 | Problem | What to do |
 |---|---|
 | "WinFsp is missing" | Install it from Settings, Drive, or `winget install WinFsp.WinFsp` |
@@ -145,4 +184,5 @@ vaultmesh check                find files whose messages were deleted on Telegra
 | A file vanished from the drive | It may have been deleted in the Telegram channel. The log names it. |
 | Messages "look missing" in the log | Most of a chat disappeared at once, so nothing was removed. Check the channel on Telegram. |
 
-Data lives in `%LOCALAPPDATA%\VaultMesh`: `config.json`, `manifest.db`, `vaultmesh.log`, `cache\`, `bin\`.
+Data lives in `%LOCALAPPDATA%\VaultMesh` (Linux: `~/.local/share/vaultmesh`, macOS: `~/Library/Application Support/VaultMesh`):
+`config.json`, `manifest.db`, `vaultmesh.log`, `lists`, `cache` with the offline files, `bin`.

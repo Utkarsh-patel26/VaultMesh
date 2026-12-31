@@ -68,6 +68,30 @@ def unwrap(vault: dict, passphrase: str) -> bytes:
         raise WrongPassphrase("That passphrase does not open this vault.") from None
 
 
+def recovery_key(master: bytes) -> tuple[str, dict]:
+    """A random key that opens the vault without the passphrase: what the owner writes down, and what is stored."""
+    raw, nonce = os.urandom(20), os.urandom(12)
+    text = base64.b32encode(raw).decode()
+    box = AESGCM(_recovery(raw)).encrypt(nonce, master, b"vaultmesh/recovery/1")
+    return "-".join(text[i:i + 4] for i in range(0, 32, 4)), {"nonce": b64(nonce), "box": b64(box), "at": int(time.time())}
+
+
+def _recovery(raw: bytes) -> bytes:
+    return HKDF(hashes.SHA256(), 32, None, b"vaultmesh/recovery/1").derive(raw)
+
+
+def recover(vault: dict, text: str) -> bytes:
+    if "recovery" not in vault:
+        raise WrongPassphrase("No recovery key was made for this vault.")
+    clean = "".join(c for c in text.upper().replace("0", "O").replace("1", "I").replace("8", "B") if c.isalnum())
+    try:
+        raw = base64.b32decode(clean)
+        return AESGCM(_recovery(raw)).decrypt(unb64(vault["recovery"]["nonce"]), unb64(vault["recovery"]["box"]),
+                                              b"vaultmesh/recovery/1")
+    except (InvalidTag, ValueError):
+        raise WrongPassphrase("That recovery key does not open this vault.") from None
+
+
 # ---------------------------------------------------------------- frames
 
 def sealed_size(size: int) -> int:

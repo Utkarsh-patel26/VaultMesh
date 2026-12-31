@@ -16,6 +16,19 @@ UNITS = {"": 1, "b": 1, "kb": 1 << 10, "mb": 1 << 20, "gb": 1 << 30, "tb": 1 << 
 _FILTER = re.compile(r"(?<!\S)(size[<>]|(?:kind|ext|after|before|sealed|in):)(\"[^\"]*\"|\S+)", re.I)
 
 
+VIEWS = ("recent", "frequent", "forgotten")
+
+
+def view_of(text: str) -> tuple[str, str | None]:
+    """`is:recent`, `is:frequent` and `is:forgotten` choose and order files by when they were opened here."""
+    m = re.search(r"(?<!\S)is:(\S+)", text, re.I)
+    if not m:
+        return text, None
+    if m[1].lower() not in VIEWS:
+        raise ValueError(f"Write is: with one of {', '.join(VIEWS)}.")
+    return text[:m.start()] + text[m.end():], m[1].lower()
+
+
 def parse(text: str) -> tuple[str, list[Callable]]:
     """Split a query into plain words and tests taking (node, path). Bad values raise ValueError."""
     tests: list[Callable] = []

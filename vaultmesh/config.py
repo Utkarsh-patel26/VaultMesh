@@ -18,6 +18,7 @@ DEFAULTS = {
     "trash_days": 7, "import_auto": True, "import_mode": "interval", "import_minutes": 30, "import_time": "03:00",
     "start_hidden": False, "theme": "harbor", "privacy": False, "read_only": False,
     "up_limit_kb": 0, "down_limit_kb": 0, "scrub_mb_day": 100,
+    "lock_minutes": 0, "lock_with_screen": False, "list_backups": 30, "backups": [], "backup_minutes": 15,
 }
 
 

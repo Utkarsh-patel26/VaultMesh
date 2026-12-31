@@ -11,12 +11,13 @@ from pathlib import Path
 import segno
 from aiohttp import WSMsgType, web
 
-from . import tools
+from . import report, tools
+from .backup import usual_folders
 from .cargo import Locked
 from .carrier import Gone
 from .dav import Dav, send_file, status_of
 from .engine import Cancelled, Engine
-from .manifest import ManifestError, Node
+from .manifest import ManifestError, Node, fold, split_ext
 
 WEB = Path(__file__).parent / "web"
 # Shown inside the app. Anything else (HTML, SVG, ...) is only ever downloaded: it could carry scripts.
@@ -79,6 +80,10 @@ class Server:
         app.router.add_get("/api/file", self.file)
         app.router.add_get("/api/versions", self.versions)
         app.router.add_get("/api/health", self.health)
+        app.router.add_get("/api/safety", self.safety)
+        app.router.add_get("/api/watch", self.watch)
+        app.router.add_get("/api/subtitle", self.subtitle)
+        app.router.add_get("/api/report", self.report)
         app.router.add_put("/api/file", self.upload)
         app.router.add_get("/api/chats", self.chats)
         app.router.add_get("/api/qr.svg", self.qr)
@@ -130,6 +135,8 @@ class Server:
                 res.set_cookie(cookie, self.ticket, httponly=True, samesite="Strict")
                 return res
             return web.Response(status=401, text="Open VaultMesh from its window or tray icon.")
+        if request.path not in ("/api/live", "/api/do/show", "/api/do/watched"):
+            self.e.touched = time.monotonic()
         try:
             res = await handler(request)
         except (ManifestError, Locked, Cancelled, Gone, ValueError, OSError) as e:
@@ -177,7 +184,8 @@ class Server:
     def _row(self, n: Node, path: str) -> dict:
         return {"id": n.id, "name": n.name, "path": path, "dir": n.is_dir, "size": n.size, "mtime": n.mtime,
                 "sealed": any("s" in p for p in n.parts), "parts": len(n.parts),
-                "borrowed": bool(n.parts) and not all(p.get("o") for p in n.parts)}
+                "borrowed": bool(n.parts) and not all(p.get("o") for p in n.parts),
+                "offline": self.e.offline_files.state(n, self.m)}
 
     async def list(self, request):
         if q := request.query.get("q"):
@@ -201,7 +209,34 @@ class Server:
                    "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"
                    if res_type != "application/pdf" else "default-src 'self'; object-src 'self'",
                    "Content-Disposition": _disposition("inline" if inline else "attachment", n.name)}
+        first = request.headers.get("Range", "bytes=0-").startswith("bytes=0-")
+        if first and request.method == "GET":
+            self.m.opened(n.id)
         return await send_file(request, self.e, n, headers)
+
+    async def safety(self, request):
+        return web.json_response({"lists": self.e.history.rows(), "usual": await asyncio.to_thread(usual_folders)})
+
+    async def watch(self, request):
+        """What the player needs besides the film: where it was left, and subtitles lying next to it."""
+        n = self.m.need(request.query.get("path", ""))
+        stem = fold(split_ext(n.name)[0])
+        subs = [c for c in self.m.children(n.parent) if not c.is_dir and c.name.lower().endswith((".srt", ".vtt"))
+                and fold(c.name).startswith(stem)]
+        return web.json_response({"at": (self.m.shared(f"watch:{n.id}") or {}).get("t", 0), "subtitles": [
+            {"path": self.m.path_of(c), "label": c.name[len(stem):].strip(". ").rsplit(".", 1)[0].strip(".") if "." in c.name[len(stem):].strip(". ")
+             else "Subtitles"} for c in subs]})
+
+    async def subtitle(self, request):
+        n = self.m.need(request.query.get("path", ""))
+        if n.is_dir or not n.name.lower().endswith((".srt", ".vtt")) or n.size > 5 << 20:
+            raise ValueError("That is not a subtitle file.")
+        raw = b"".join([c async for c in self.e.cargo.fetch(n.parts, 0, n.size)])
+        return web.Response(text=to_vtt(raw), content_type="text/vtt", charset="utf-8")
+
+    async def report(self, request):
+        return web.Response(text=await report.write(self.e), content_type="text/plain", charset="utf-8",
+                            headers={"Content-Disposition": _disposition("attachment", "vaultmesh-report.txt")})
 
     async def versions(self, request):
         return web.json_response([{"id": v.id, "size": v.size, "mtime": v.mtime, "replaced": v.dead}
@@ -335,6 +370,63 @@ class Server:
         self.e._check_writable()
         await self.e.empty_trash(id)
 
+    async def act_pause(self, on, id=None):
+        self.e.pause(bool(on), id)
+
+    async def act_prefer(self, id, on=True):
+        self.e.prefer(id, bool(on))
+
+    async def act_offline(self, paths, on):
+        for p in paths:
+            self.e.offline_files.pin(self.m.need(p), bool(on))
+        self.e.emit()
+        self.e.spawn(self.e.offline_files.tend(), "Could not keep files on this computer")
+
+    async def act_watched(self, path, at, share=False):
+        """The page reports often; other computers hear about it only when playing stops."""
+        n = self.m.need(path)
+        if share and self.m.shared(f"watch:{n.id}", {"t": 0})["t"] != int(at):
+            self.m.share(f"watch:{n.id}", {"t": int(at)})
+
+    # safety
+    async def act_vault_lock(self):
+        await self.e.vault_lock()
+
+    async def act_recovery_key(self, passphrase):
+        return {"key": await self.e.vault_recovery_key(passphrase)}
+
+    async def act_vault_recover(self, key, passphrase):
+        await self.e.vault_recover(key, passphrase)
+
+    async def act_devices(self):
+        self.e._need_ready()
+        return {"rows": await self.e.carrier.devices()}
+
+    async def act_end_device(self, id):
+        self.e._need_ready()
+        await self.e.carrier.end_device(id)
+        self.e.log("A device was signed out of your Telegram account.")
+
+    async def act_save_list(self):
+        self.e._need_ready()
+        return {"name": self.e.history.save(always=True)}
+
+    async def act_restore_list(self, name):
+        return self.e.history.restore(name)
+
+    async def act_save_copy(self, path, folder):
+        self.e.save_copy(path, folder)
+
+    async def act_backup_add(self, folder):
+        return self.e.backups.add(folder)
+
+    async def act_backup_drop(self, id):
+        self.e.backups.drop(id)
+
+    async def act_backup_now(self):
+        self.e._check_writable()
+        self.e.spawn(self.e.backups.run(), "Backup failed")
+
     async def act_cancel(self, id):
         self.e.cancel(id)
 
@@ -446,6 +538,20 @@ def _type(name: str) -> str:
     code = name.rsplit(".", 1)[-1].lower() in ("md", "log", "ini", "py", "js", "ts", "css", "json", "csv", "yml", "yaml",
                                                "toml", "sh", "c", "h", "cpp", "java", "go", "rs", "sql", "srt")
     return "text/plain; charset=utf-8" if kind == "text/plain" or code else kind
+
+
+def to_vtt(raw: bytes) -> str:
+    """Browsers only take WebVTT. SRT differs in its header and in the commas of its times."""
+    for code in ("utf-8-sig", "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "cp1252", "latin-1"):
+        try:
+            text = raw.decode(code)
+            break
+        except UnicodeDecodeError:
+            continue
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if text.startswith("WEBVTT"):
+        return text
+    return "WEBVTT\n\n" + re.sub(r"(\d\d:\d\d:\d\d),(\d{3})", r"\1.\2", text)
 
 
 def _disposition(kind: str, name: str) -> str:

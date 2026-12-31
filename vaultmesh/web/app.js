@@ -114,7 +114,7 @@ const F = { path: "/", rows: [], sel: new Set(), at: 0, query: "", clip: null, s
 let trashRows = [], chats = null, chatsTurn = 0;
 const memo = new Map();
 
-const SPACES = [["files", "Files"], ["trash", "Trash"], ["sources", "Channels"], ["settings", "Settings"], ["log", "Log"], ["health", "Health"]];
+const SPACES = [["files", "Files"], ["trash", "Trash"], ["sources", "Channels"], ["settings", "Settings"], ["log", "Log"], ["health", "Health"], ["safety", "Safety"]];
 
 /** Re-render a region only when what it shows changed, so typing and scrolling are left alone. */
 function region(id, deps, render) {
@@ -146,6 +146,7 @@ function draw() {
     files: () => [filesTile(), previewTile(), movesTile()], trash: () => [trashTile()],
     sources: () => [folderTile(), importTile()],
     settings: () => [driveTile(), copyTile(), vaultTile(), themeTile(), accountTile()], log: () => [logTile()], health: () => [integrityTile(), duplicatesTile(), biggestTile()],
+    safety: () => [backupTile(), listsTile(), saveTile(), lockTile(), devicesTile()],
   }[mode]();
   if (layout !== mode) {
     layout = mode;
@@ -159,6 +160,7 @@ function go(to) {
   if (to === "trash") loadTrash();
   if (to === "sources") loadChats();
   if (to === "health") loadHealth();
+  if (to === "safety") loadSafety();
   if (to === "settings") call("autostart").then((r) => { auto = r.on; draw(); }).catch(() => {});
   draw();
   $("#deck").focus();
@@ -280,13 +282,19 @@ function loginTile() {
 }
 
 function lockedTile() {
-  return region("locked", [1], () => {
+  return region("locked", [S.recovery], () => {
     const pass = h("input", { type: "password", autocomplete: "off", autofocus: true });
     return h("section.tile", h("form.pad", { onsubmit: async (e) => { e.preventDefault(); await act("vault-unlock", { passphrase: pass.value }, "Vault unlocked"); } },
       h("h1", "Unlock your vault"),
-      h("p.dim", "The file list in this account is sealed. Enter the vault passphrase once and this computer will remember the key."),
+      h("p.dim", "The file list in this account is sealed. Enter the vault passphrase to open it on this computer."),
       h("label.field", h("span", "Vault passphrase"), pass),
-      h("div.row", h("button.main", "Unlock"), button("Sign out", signOut, "plain"))));
+      h("div.row", h("button.main", "Unlock"), S.recovery && button("Use the recovery key", async () => {
+        const got = await ask({ title: "Open with the recovery key", text: "You also choose a new passphrase, because the old one is forgotten.", ok: "Open the vault",
+          fields: [{ label: "Recovery key" }, { label: "New passphrase, at least 8 characters", type: "password", autocomplete: "new-password" }, { label: "Repeat it", type: "password", autocomplete: "new-password" }] });
+        if (!got) return;
+        if (got[1] !== got[2]) return toast("The two passphrases are different.", true);
+        await act("vault-recover", { key: got[0], passphrase: got[1] }, "Vault opened with a new passphrase");
+      }, "plain"), button("Sign out", signOut, "plain"))));
   });
 }
 
@@ -525,7 +533,7 @@ function filesTile() {
               e.dataTransfer.setData("application/x-vaultmesh", JSON.stringify([...F.sel]));
             } },
             chip(r), h("span.name", r.name, F.query && h("small", parent(r.path))),
-            h("span.tag", [r.channel && "channel", r.sealed && "sealed", r.borrowed && "from a chat"].filter(Boolean).join(", ")),
+            h("span.tag", [r.channel && "channel", r.sealed && "sealed", r.borrowed && "from a chat", r.offline && (r.offline === "here" ? "offline" : "fetching")].filter(Boolean).join(", ")),
             h("span", r.dir ? "" : size(r.size)), h("span", when(r.mtime)));
           if (r.dir) dropZone(el, r.path);
           return el;
@@ -539,7 +547,7 @@ const TEXT = new Set("txt md log json csv ini py js ts css xml yml yaml toml sh 
 
 function previewTile() {
   const r = F.preview;
-  return region("preview", [r && [r.id, r.path, r.size, r.mtime], !r && [S.stats, S.user?.name]], () => {
+  return region("preview", [r && [r.id, r.path, r.size, r.mtime, r.offline], !r && [S.stats, S.user?.name]], () => {
     if (!r) {
       return h("section.tile", { "aria-label": "Overview" }, h("div.pad", h("h2", "Aboard"),
         h("p", `${count(S.stats.files, "file")} in ${count(S.stats.folders, "folder")}, ${size(S.stats.bytes)} in total.`),
@@ -549,14 +557,14 @@ function previewTile() {
     if (!r.dir) {
       const kind = KIND[ext(r.name)], url = fileUrl(r.path);
       if (kind === "photos" && ext(r.name) !== "svg") view = h("img", { src: url, alt: r.name });
-      else if (kind === "videos") view = h("video", { src: url, controls: true, preload: "metadata" });
+      else if (kind === "videos") view = player(r, url);
       else if (kind === "music") view = h("audio", { src: url, controls: true, preload: "metadata" });
       else if (ext(r.name) === "pdf") view = h("iframe", { src: url, title: r.name });
       else if (TEXT.has(ext(r.name)) && r.size) {
         view = h("pre", "");
         fetch(url, { headers: { Range: "bytes=0-65535" } }).then((x) => x.ok ? x.text() : Promise.reject()).then((t) => { view.textContent = t; }, () => { view.textContent = "This file could not be read."; });
       } else view = h("p.dim", "No preview for this kind of file.");
-      if (view.src) view.onerror = () => view.replaceWith(h("p.dim", "This file cannot be shown here."));
+      if (view.src && view.tagName !== "DIV") view.onerror = () => view.replaceWith(h("p.dim", "This file cannot be shown here."));
     }
     return h("section.tile", { "aria-label": "Preview" },
       h("div.top", h("h2.crumbs", r.name)), view && h("div.view", view),
@@ -564,9 +572,35 @@ function previewTile() {
         h("span.dim", `Changed ${new Date(r.mtime * 1000).toLocaleString()}`),
         r.sealed && h("span.dim", "Sealed. Telegram only sees scrambled bytes."),
         r.borrowed && h("span.dim", "Points at a message in one of your chats. Deleting it here leaves the message alone."),
-        h("div.row", button(r.dir ? "Open" : "Download", () => activate(r)), button("Verify", () => verify([r.path]))),
+        h("div.row", button(r.dir ? "Open" : "Download", () => activate(r)), button("Verify", () => verify([r.path])),
+          button(r.offline ? "Do not keep offline" : "Keep offline", async () => {
+            if (!await act("offline", { paths: [r.path], on: !r.offline }, r.offline ? "It opens from Telegram again" : "Downloading it so it opens without internet")) return;
+            await load();
+            F.preview = F.rows.find((x) => x.id === r.id) || null;
+            draw();
+          })),
+        r.offline && h("span.dim", r.offline === "here" ? `Kept on this computer, using ${size(r.size)} of its disk. Opens without internet.` : "Being kept on this computer. It opens without internet once it is complete."),
         !r.dir && versionList(r)));
   });
+}
+
+/** A film with its subtitles, its speed, and the place where it was left, on any computer. */
+function player(r, url) {
+  const v = h("video", { src: url, controls: true, preload: "metadata" });
+  const speeds = h("select", { "aria-label": "Speed", onchange: (e) => { v.playbackRate = +e.target.value; } }, [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((x) => h("option", { value: x, selected: x === 1 }, `${x}x`)));
+  const extra = h("div.row", h("label.field", h("span", "Speed"), speeds),
+    document.pictureInPictureEnabled && button("Small window", () => v.requestPictureInPicture().catch((e) => toast(e.message, true))));
+  const box = h("div.player", v, extra);
+  const note = () => { if (v.duration > 300 && v.currentTime > 5) call("watched", { path: r.path, at: v.currentTime > v.duration * 0.95 ? 0 : v.currentTime, share: true }).catch(() => {}); };
+  v.onpause = note;
+  const gone = new MutationObserver(() => { if (!box.isConnected) { gone.disconnect(); if (!v.paused) note(); v.pause(); } });
+  gone.observe($("#deck"), { childList: true, subtree: true });
+  fetch(`/api/watch?path=${encodeURIComponent(r.path)}`).then((x) => x.json()).then(({ at, subtitles }) => {
+    subtitles.forEach((s, i) => v.append(h("track", { kind: "subtitles", label: s.label, src: `/api/subtitle?path=${encodeURIComponent(s.path)}`, default: !i })));
+    if (at > 0) extra.append(button(`Continue at ${new Date(at * 1000).toISOString().slice(at < 3600 ? 14 : 11, 19)}`, () => { v.currentTime = at; return v.play(); }, "main"));
+  }).catch(() => {});
+  v.onerror = () => { v.replaceWith(h("p.dim", "This film cannot be shown here. Open it from the drive with another player.")); extra.remove(); };
+  return box;
 }
 
 function versionList(r) {
@@ -593,17 +627,23 @@ async function verify(paths) {
 const speed = new Map();
 function movesTile() {
   const T = S.transfers;
-  return region("moves", T, () => h("section.tile", { "aria-label": "Transfers" }, h("div.pad",
-    h("h2", "Transfers"),
-    !T.length && h("p.dim", "Nothing is moving."),
+  const keep = S.offline_files.busy, back = S.backups.running;
+  return region("moves", [T, S.paused, keep, back], () => h("section.tile", { "aria-label": "Transfers" }, h("div.pad",
+    h("div.row.spread", h("h2", "Transfers"), (S.paused || T.some((t) => t.kind === "up" && t.state === "active")) && button(S.paused ? "Resume uploads" : "Pause uploads", () => act("pause", { on: !S.paused }), "plain")),
+    !T.length && !keep && !back && h("p.dim", S.paused ? "Uploads are paused." : "Nothing is moving."),
+    back && h("p.dim", back.total ? `Backing up ${back.name}: ${back.done.toLocaleString()} of ${count(back.total, "file")}.` : "Looking for files to back up."),
+    keep && h("div.move", h("b", `Keeping ${keep.name}`), h("span"), h("div.track", h("i", { "--at": (keep.total ? (keep.done / keep.total) * 100 : 0) + "%" })), h("small", `${size(keep.done)} of ${size(keep.total)}`)),
     T.length > 0 && h("div.moves", T.map((t) => {
       const failed = t.state === "failed", part = t.total ? Math.min(100, (t.done / t.total) * 100) : 0;
       const secs = Date.now() / 1000 - t.started;
       if (!speed.has(t.id) || secs > 2) speed.set(t.id, t.done / Math.max(secs, 1));
       const note = failed ? t.error : t.state === "queued" ? "Waiting to upload. Keep the original until it is gone from this list."
-        : `${size(t.done)}${t.total ? ` of ${size(t.total)}` : ""}, ${size(speed.get(t.id))}/s`;
-      return h("div.move", h("b", { title: S.settings.privacy ? "" : t.path }, (t.kind === "up" ? "Up  " : "Down  ") + t.path.split("/").pop()),
-        t.kind === "up" && t.state !== "queued" ? button(failed ? "Dismiss" : "Cancel", () => act("cancel", { id: t.id }), "plain") : h("span"),
+        : `${size(t.done)}${t.total ? ` of ${size(t.total)}` : ""}, ${t.paused || (S.paused && t.kind === "up") ? "paused" : `${size(speed.get(t.id))}/s`}`;
+      const several = T.filter((x) => x.kind === "up" && x.state === "active").length > 1;
+      return h("div.move", h("b", { title: S.settings.privacy ? "" : t.path }, ({ up: "Up  ", down: "Down  ", save: "Saving  " })[t.kind] + (t.path.split("/").pop() || S.settings.label)),
+        t.kind !== "down" && t.state !== "queued" ? h("span.row", !failed && button(t.paused ? "Resume" : "Pause", () => act("pause", { id: t.id, on: !t.paused }), "plain"),
+          !failed && several && t.kind === "up" && button(t.first ? "Going first" : "First", () => act("prefer", { id: t.id, on: !t.first }), "plain"),
+          button(failed ? "Dismiss" : "Cancel", () => act("cancel", { id: t.id }), "plain")) : h("span"),
         !failed && h("div.track", h("i", { "--at": part + "%" })), h("small", { class: failed ? "bad" : "" }, note));
     })))));
 }
@@ -829,6 +869,87 @@ function biggestTile() {
     h("div.chats", (health?.biggest || []).map((r) => fileRow(r, `${size(r.size)}, ${when(r.mtime)}`))))));
 }
 
+// ---------------------------------------------------------------- safety
+
+let safety = null, devices = null;
+async function loadSafety() {
+  devices = null;
+  const r = await fetch("/api/safety");
+  if (r.ok) safety = await r.json();
+  draw();
+  devices = (await call("devices").catch(() => ({ rows: [] }))).rows;
+  draw();
+}
+const pickFolder = async (title) => (await act("pick-folder"))?.path || (await ask({ title, fields: [{ label: "Full path" }], ok: "Use this folder" }))?.[0];
+
+function backupTile() {
+  const b = S.backups, s = S.settings;
+  return region("backup", [b.rows, !!b.running, s.backup_minutes, safety?.usual], () => {
+    const have = new Set(b.rows.map((x) => x.from.toLowerCase()));
+    const add = async (folder) => { const o = folder && await act("backup-add", { folder }); if (o) toast(`Copies go to ${o.to}`); };
+    return h("section.tile", h("div.pad", h("h1", "Back up folders"),
+      h("p.dim", "New and changed files in these folders are copied to Telegram by themselves. Deleting a file on this computer never deletes its copy, and changed files keep their earlier versions."),
+      b.rows.length > 0 && h("div.chats", b.rows.map((x) => h("div.chat", h("span.name", { title: S.settings.privacy ? "" : x.from }, x.from,
+        h("small", { class: x.problem ? "bad" : "" }, x.problem || (x.at ? `${count(x.files, "file")}, last checked ${when(x.at)}` : "Waiting for the first run"))),
+        button("Show", () => reveal(x.to), "plain"), button("Stop", () => act("backup-drop", { id: x.id }, "Stopped. The copies stay."), "plain")))),
+      h("div.row", (safety?.usual || []).filter((f) => !have.has(f.path.toLowerCase())).map((f) => button(f.name, () => add(f.path))),
+        button("Choose a folder", async () => add(await pickFolder("Folder to back up")), b.rows.length ? "" : "main")),
+      b.rows.length > 0 && h("div.row", button("Back up now", () => act("backup-now", {}, "Backup started"), "main", { disabled: !!b.running }),
+        h("label.field", h("span", "Look for changes"), select([[1, "Every minute"], [15, "Every 15 minutes"], [60, "Every hour"], [360, "Every 6 hours"], [1440, "Once a day"]], s.backup_minutes, (v) => set({ backup_minutes: +v })))),
+      h("p.dim", "Folders like node_modules and temporary files are left out. A file named .driveignore can leave out more, with the same rules as .gitignore.")));
+  });
+}
+
+function listsTile() {
+  const rows = safety?.lists;
+  return region("lists", [rows, S.settings.list_backups], () => h("section.tile", h("div.pad", h("h1", "Go back in time"),
+    h("p.dim", "A copy of the file list is kept on this computer every day. Going back returns every file and folder to where it was. Files emptied from the trash since then cannot come back."),
+    !rows ? h("p.dim", "Looking.") : !rows.length ? h("p.dim", "No copy yet. The first one is made a few minutes after starting.")
+      : h("div.chats", rows.map((x) => h("div.chat", h("span.name", new Date(x.at * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })), button("Go back to this", async () => {
+        if (!await ask({ title: "Go back to this list?", text: "Anything added since goes to the trash. The list as it is now is saved first, so you can return to it.", ok: "Go back" })) return;
+        const o = await act("restore-list", { name: x.name });
+        if (o) toast(`${count(o.restored, "item")} restored${o.missing_count ? `, ${o.missing_count} no longer on Telegram` : ""}`);
+        await loadSafety();
+      })))),
+    h("div.row", button("Save a copy now", async () => { await act("save-list", {}, "Saved"); await loadSafety(); }),
+      h("label.field", h("span", "Keep"), select([[0, "None"], [7, "7 copies"], [30, "30 copies"], [90, "90 copies"], [365, "365 copies"]], S.settings.list_backups, (v) => set({ list_backups: +v })))))));
+}
+
+function saveTile() {
+  return region("save", [S.stats.bytes, S.offline_files.count, S.offline_files.bytes], () => h("section.tile", h("div.pad", h("h1", "Copies on this computer"),
+    h("p.dim", "Save everything as ordinary files, for example to a USB disk. Run it again to add what is new."),
+    h("div.row", button("Save everything to a folder", async () => {
+      const folder = await pickFolder("Where to save everything");
+      if (folder && await ask({ title: "Save everything?", text: `Up to ${size(S.stats.bytes)} will be downloaded to ${folder}.`, ok: "Save everything" })) await act("save-copy", { path: "/", folder }, "Saving. See Transfers in Files.");
+    }, "main")),
+    h("p.dim", S.offline_files.count ? `${count(S.offline_files.count, "item")} kept offline, using ${size(S.offline_files.bytes)}.` : "Select a file and choose Keep offline to open it without internet."))));
+}
+
+function lockTile() {
+  const v = S.vault, s = S.settings;
+  return region("lock", [v, S.recovery, s.lock_minutes, s.lock_with_screen], () => h("section.tile", h("div.pad", h("h1", "Vault lock"),
+    !v.exists ? [h("p.dim", "Create a vault in Settings first. Then it can lock itself when you leave."), h("div.row", button("Open Settings", () => go("settings")))] : [
+      h("p.dim", "While the vault is locked, the drive looks empty and nothing opens until the passphrase is entered."),
+      h("label.field", h("span", "Lock when not used for"), select([[0, "Never"], [5, "5 minutes"], [15, "15 minutes"], [60, "1 hour"], [240, "4 hours"]], s.lock_minutes, (x) => set({ lock_minutes: +x }))),
+      check("Lock together with the screen", null, s.lock_with_screen, (on) => set({ lock_with_screen: on })),
+      h("p", { class: S.recovery ? "dim" : "" }, S.recovery ? "A recovery key exists for this vault." : "There is no recovery key. If you forget the passphrase, sealed files are lost."),
+      h("div.row", button("Lock now", () => act("vault-lock", {}, "Vault locked"), "main"), button(S.recovery ? "Make a new recovery key" : "Make a recovery key", async () => {
+        const got = await ask({ title: "Make a recovery key", text: "It opens the vault if you forget the passphrase.", ok: "Make the key", fields: [{ label: "Vault passphrase", type: "password" }] });
+        const o = got && await act("recovery-key", { passphrase: got[0] });
+        if (o) await ask({ title: "Write this down", text: "It is shown only once. Keep it on paper, away from this computer.", ok: "I wrote it down", fields: [{ label: "Recovery key", value: o.key, readOnly: true }] });
+      }))])));
+}
+
+function devicesTile() {
+  return region("devices", [devices, S.settings.privacy], () => h("section.tile", h("div.pad", h("h1", "Devices on your account"),
+    h("p.dim", "Everything signed in to your Telegram account. Sign out what you do not know."),
+    !devices ? h("p.dim", "Asking Telegram.") : h("div.chats", devices.map((d) => h("div.chat", h("span.name", d.app, h("small", [d.device, d.where, d.current ? "" : `active ${when(d.active)}`].filter(Boolean).join(", "))),
+      d.current ? h("span.tag", "this one") : button("Sign out", async () => {
+        if (!await ask({ title: `Sign out ${d.app}?`, text: "That device will have to sign in to Telegram again.", ok: "Sign out", danger: true })) return;
+        if (await act("end-device", { id: d.id }, "Signed out")) await loadSafety();
+      }, "plain")))))));
+}
+
 function logTile() {
   return region("log", S.log, () => h("section.tile", { "aria-label": "Log" }, h("div.top", h("h1.crumbs", "Log")),
     h("div.log", S.log.length ? S.log.toReversed().map((l) => h("div", h("span.dim", new Date(l.at * 1000).toLocaleTimeString([], { hour12: false })), h("span", { class: l.error ? "bad" : "" }, l.text))) : h("p.dim", "Nothing has happened yet."))));
@@ -842,9 +963,23 @@ function commands() {
     ["Upload files", () => $("#pick").click(), "U"], ["New folder", newFolder, "N"], ["Sync now", () => act("sync", {}, "Synced")],
     S.drive.mounted ? ["Open the drive", () => act("open-drive")] : ["Mount the drive", () => act("mount")],
     S.drive.mounted && ["Unmount the drive", () => act("unmount")], ["Import from chats now", () => act("import-now")],
+    ["Recently opened files", () => search("is:recent")], ["Files you open most", () => search("is:frequent")], ["Large files you never open", () => search("is:forgotten")],
+    [S.paused ? "Resume all uploads" : "Pause all uploads", () => act("pause", { on: !S.paused })],
+    S.backups.rows.length > 0 && ["Back up folders now", () => act("backup-now", {}, "Backup started")],
+    S.vault.exists && ["Lock the vault", () => act("vault-lock", {}, "Vault locked")],
+    ["Save a report for troubleshooting", saveReport],
     ...Object.entries(THEMES).map(([id, name]) => [`Use ${name} colours`, () => set({ theme: id })]),
     [S.settings.privacy ? "Show names again" : "Hide names (privacy mode)", togglePrivacy, "P"], ["Keyboard shortcuts", help, "?"], ["Quit VaultMesh", () => act("quit")],
   ].filter(Boolean);
+}
+
+const search = (q) => { space = "files"; Object.assign(F, { query: q, sel: new Set(), at: 0, preview: null }); return load(); };
+function saveReport() {
+  const a = h("a", { href: "/api/report", download: "vaultmesh-report.txt" });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  toast("The report has no file names, keys or personal details in it.");
 }
 
 const togglePrivacy = () => set({ privacy: !S.settings.privacy });
@@ -868,7 +1003,7 @@ function openPalette() {
     if (mine !== turn || !r.ok) return;
     const { rows } = await r.json();
     items = [...items, ...rows.slice(0, 12).map((x) => [x.name, () => (x.dir ? open(x.path) : open(parent(x.path)).then(() => choose(F.rows.findIndex((y) => y.path === x.path)))), parent(x.path)]),
-      rows.length && [`Show all results for "${q}"`, () => { space = "files"; Object.assign(F, { query: q, sel: new Set(), at: 0, preview: null }); load(); }]].filter(Boolean);
+      rows.length && [`Show all results for "${q}"`, () => search(q)]].filter(Boolean);
     show();
   };
   input.oninput = update;
@@ -882,7 +1017,7 @@ function openPalette() {
 }
 
 function help() {
-  const keys = [["1 to 6", "Switch workspace"], ["P", "Hide or show names"], ["Ctrl K or /", "Search and commands"], ["Up, Down or K, J", "Move"], ["Enter", "Open or download"], ["Backspace", "Up one folder"],
+  const keys = [["1 to 7", "Switch workspace"], ["P", "Hide or show names"], ["Ctrl K or /", "Search and commands"], ["Up, Down or K, J", "Move"], ["Enter", "Open or download"], ["Backspace", "Up one folder"],
     ["U", "Upload"], ["N", "New folder"], ["F2", "Rename"], ["Delete", "Move to trash"], ["Ctrl X, C, V", "Cut, copy, paste"], ["Ctrl A", "Select everything"], ["Esc", "Clear"]];
   const d = $("#ask");
   d.replaceChildren(h("div.pad", h("h2", "Keyboard shortcuts"), keys.map(([k, t]) => h("div.row.spread", h("span", t), h("kbd", k))), h("div.row", button("Close", () => d.close(), "main"))));

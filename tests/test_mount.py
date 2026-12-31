@@ -252,3 +252,11 @@ async def test_a_file_deleted_while_open_goes_to_the_trash_under_its_name(files)
     assert ".fuse_hidden0001" not in await asyncio.to_thread(files.readdir, "/", 0)
     await asyncio.to_thread(files.unlink, "/.fuse_hidden0001")
     assert files.e.manifest.find("/note.txt") is None and [t.name for t in files.e.manifest.trash()] == ["note.txt"]
+
+
+async def test_a_date_set_during_a_long_upload_is_kept(files, monkeypatch):
+    monkeypatch.setattr("vaultmesh.mount.IN_MEMORY", MB)
+    fh = await asyncio.to_thread(write, files, "/big.bin", bytes(3 * MB))
+    await asyncio.to_thread(files.utimens, "/big.bin", (int(1.6e18), int(1.6e18)))
+    await asyncio.to_thread(files.release, "/big.bin", fh)
+    assert files.e.manifest.find("/big.bin").mtime == 1.6e9

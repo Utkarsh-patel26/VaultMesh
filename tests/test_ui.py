@@ -1,5 +1,6 @@
 """Drives the interface in a real browser (installed Chrome or Edge). Set SHOTS=folder to keep screenshots."""
 
+import asyncio
 import io
 import os
 import random
@@ -224,3 +225,68 @@ async def test_small_window(page):
     await page.wait_for_selector(".item")
     assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     await shot(page, "small")
+
+
+async def test_safety_offline_and_player(page, tmp_path):
+    e = page.engine
+    docs = tmp_path / "Papers"
+    docs.mkdir()
+    (docs / "cv.txt").write_text("me")
+    os.utime(docs / "cv.txt", (1.6e9, 1.6e9))
+    e.history.save()
+    await page.keyboard.press("7")
+    await page.wait_for_selector("h1 >> text=Go back in time")
+    await page.wait_for_selector(".chat >> text=this one")
+    await page.click("text=Choose a folder")
+    await page.wait_for_selector(".toast.bad")  # no native folder window in a browser
+    await page.fill("dialog input", str(docs))
+    await page.click("dialog button.main")
+    await page.wait_for_selector(".chat >> text=Papers")
+    await page.click("text=Back up now")
+    await until(lambda: any(n.name == "cv.txt" for n in e.manifest.files()))
+    await page.wait_for_selector(".chat small >> text=1 file")
+    await e.vault_create("a long passphrase")
+    await page.click("text=Make a recovery key")
+    await page.fill("dialog input", "a long passphrase")
+    await page.click("dialog button.main")
+    await page.wait_for_selector("dialog >> text=Write this down")
+    key = await page.input_value("dialog input")
+    assert len(key) == 39
+    await page.click("dialog button.main")
+    await page.wait_for_selector("text=A recovery key exists")
+    await shot(page, "safety")
+    await page.click("text=Lock now")
+    await page.click("text=Use the recovery key")
+    for i, text in enumerate((key, "a new passphrase", "a new passphrase")):
+        await page.fill(f"dialog input >> nth={i}", text)
+    await page.click("dialog button.main")
+    await page.wait_for_selector("text=Lock now")
+    # go back: a folder made since then disappears
+    e.manifest.mkdir("/Later")
+    await page.click("text=Go back to this")
+    await page.click("dialog button.main")
+    await until(lambda: e.manifest.find("/Later") is None)
+    # keep a file, watch a film with subtitles
+    srt = b"1\r\n00:00:01,000 --> 00:00:02,500\r\nPahad mein subah\r\n"
+    await e.receive("/Himalaya drone.en.srt", stream(srt), len(srt))
+    e.manifest.share(f"watch:{e.manifest.find('/Himalaya drone.mp4').id}", {"t": 754})
+    await page.keyboard.press("1")
+    await page.click(".item >> text=notes.md")
+    await page.click(".item >> text=budget.xlsx")
+    await page.click("text=Keep offline")
+    await page.wait_for_selector(".item .tag >> text=offline")
+    # the pretend film is noise, so hold back the error that replaces the player
+    await page.evaluate("addEventListener('error', (x) => x.target.tagName === 'VIDEO' && x.stopImmediatePropagation(), true)")
+    await page.click(".item >> text=Himalaya drone.mp4")
+    await page.wait_for_selector("text=Continue at 12:34")
+    assert await page.evaluate("document.querySelector('track').label") == "en"
+    vtt = await page.evaluate("fetch(document.querySelector('track').src).then((r) => r.text())")
+    assert vtt.startswith("WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.500")
+    await shot(page, "player")
+    # pausing
+    e.pause(True)
+    job = asyncio.create_task(e.receive("/slow.bin", stream(bytes(3_000_000)), 3_000_000))
+    await page.wait_for_selector(".move >> text=paused")
+    await shot(page, "paused")
+    await page.click("text=Resume uploads")
+    await job

@@ -23,6 +23,8 @@ from .clock import Clock
 ROOT = "root"
 NS = uuid.UUID("5b0f8a52-7d0e-4b43-9d0b-6a7a5f1f0c11")
 FORGET_AFTER = 180 * 86400
+FORGOTTEN_AFTER = 90 * 86400
+FORGOTTEN_SIZE = 50 << 20
 COLUMNS = "id,parent,name,kind,size,parts,mtime,ctime,stamp,dead,batch,purged"
 
 
@@ -130,6 +132,7 @@ class Manifest:
             CREATE INDEX IF NOT EXISTS by_place ON nodes(parent, fold) WHERE dead=0;
             CREATE INDEX IF NOT EXISTS by_batch ON nodes(batch) WHERE dead>0;
             CREATE TABLE IF NOT EXISTS shared(key TEXT PRIMARY KEY, value TEXT NOT NULL, stamp TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS opens(id TEXT PRIMARY KEY, n INTEGER NOT NULL, at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS local(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
         last = self.db.execute(
@@ -227,12 +230,30 @@ class Manifest:
 
     def search(self, text: str, limit: int = 200) -> list[Node]:
         """Newest first. See query.py for the filters."""
+        text, view = query.view_of(text)
         words, tests = query.parse(text)
+        if view:
+            return [n for n in self._viewed(view) if fold(words) in fold(n.name)
+                    and (not tests or all(t(n, self.path_of(n)) for t in tests))][:limit]
         q = fold(words).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         found = self._query("dead=0 AND fold LIKE ? ESCAPE '\\' ORDER BY mtime DESC LIMIT ?", f"%{q}%", -1 if tests else limit)
         if tests:
             found = [n for n in found for p in (self.path_of(n),) if all(t(n, p) for t in tests)]
         return found[:limit]
+
+    def opened(self, node_id: str) -> None:
+        """Remembered on this computer only."""
+        self.db.execute("INSERT INTO opens VALUES(?,1,?) ON CONFLICT(id) DO UPDATE SET n=n+1, at=excluded.at",
+                        (node_id, self._now()))
+
+    def _viewed(self, view: str) -> list[Node]:
+        opens = {i: (n, at) for i, n, at in self.db.execute("SELECT id,n,at FROM opens")}
+        if view == "forgotten":
+            old = self._now() - FORGOTTEN_AFTER
+            return [n for n in self._query("dead=0 AND kind='f' AND size>=? AND ctime<? ORDER BY size DESC", FORGOTTEN_SIZE, old)
+                    if opens.get(n.id, (0, 0))[1] < old]
+        got = [n for i in opens if (n := self.by_id(i)) and not n.dead]
+        return sorted(got, key=lambda n: opens[n.id][::-1] if view == "recent" else opens[n.id], reverse=True)
 
     def biggest(self, limit: int = 50) -> list[Node]:
         return self._query("dead=0 AND kind='f' ORDER BY size DESC LIMIT ?", limit)
@@ -479,6 +500,38 @@ class Manifest:
         used = self.live_refs()
         return list({ref(p): p for p in parts if ref(p) not in used}.values())
 
+    def rewind(self, data: dict) -> dict:
+        """Make the tree look as it did in an earlier export. What came later goes to the trash, replaced contents become
+        versions, and everything counts as a new change, so other computers follow. A file whose bytes were deleted
+        since is left as it is now and reported."""
+        if data.get("format") != "vaultmesh-manifest" or data.get("v") != 1:
+            raise ValueError("This copy was written by an incompatible version.")
+        then = {n.id: n for n in map(self._node, data["nodes"]) if not n.dead}
+        used, missing = self.live_refs(), []
+        for n in list(then.values()):
+            if any(p.get("o") and ref(p) not in used for p in n.parts):
+                missing.append(n.name)
+                del then[n.id]
+        restored = 0
+        with self._tx():
+            lost = {n.id for n in map(self._node, data["nodes"]) if not n.dead} - set(then)
+            later = {n.id: n for n in self._query("dead=0") if n.id not in then and n.id not in lost}
+            tops = [n for n in later.values() if n.parent not in later]
+            for n in tops:
+                self._bury(n, purged=0)
+            for n in then.values():
+                cur = self.by_id(n.id)
+                if cur and not cur.dead and (cur.parent, cur.name, cur.size, cur.parts, cur.mtime) == (n.parent, n.name, n.size, n.parts, n.mtime):
+                    continue
+                if cur and not cur.purged and cur.parts and cur.parts != n.parts:  # also when it was just put in the trash
+                    prev, now = f"{cur.id}.{uuid.uuid4().hex[:12]}", self._now()
+                    self._write(Node(prev, cur.parent, cur.name, "f", cur.size, cur.parts, cur.mtime, cur.ctime, dead=now, batch=prev))
+                n.dead, n.batch, n.purged = 0, "", 0
+                self._write(n)
+                restored += 1
+            self._heal()
+        return {"restored": restored, "removed": len(tops), "missing": missing}
+
     # ------------------------------------------------------------ settings that travel, and ones that do not
 
     def shared(self, key: str, default=None):
@@ -501,7 +554,7 @@ class Manifest:
         self.db.execute("INSERT OR REPLACE INTO local VALUES(?,?)", (key, json.dumps(value)))
 
     def wipe(self) -> None:
-        self.db.executescript("DELETE FROM nodes; DELETE FROM shared; DELETE FROM local;")
+        self.db.executescript("DELETE FROM nodes; DELETE FROM shared; DELETE FROM local; DELETE FROM opens;")
         self._stats = None
 
     # ------------------------------------------------------------ exchange with other computers

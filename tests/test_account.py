@@ -44,6 +44,13 @@ class Account(LocalCarrier):
     async def open_hold(self, saved):
         return {"id": 1, "hash": 2}
 
+    def assume_hold(self, saved):
+        assert saved == {"id": 1, "hash": 2}
+
+    async def snapshots(self, after):
+        await self.connect()
+        return await super().snapshots(after)
+
     async def sign_out(self):
         type(self).valid = False
 
@@ -110,6 +117,34 @@ async def test_offline_start_keeps_trying(start, monkeypatch):
     await e.set_app_key(*KEY)
     await e.begin_phone("+919876543210")
     await e.enter_code("111")
+    for name in ("kept", "other"):
+        await e.receive(f"/{name}", stream(name.encode()), len(name))
+    e.offline_files.pin(e.manifest.find("/kept"), True)
+    await e.offline_files.tend()
+    await e.stop()
+    start.net.down = 3
+    monkeypatch.setattr(E, "RETRY_OFFLINE", 0.3)
+    e = await start()
+    await ready(e)
+    assert e.offline and e.user["name"] == "U"
+    assert await read(e, "/kept") == b"kept"  # the list and the kept file work without internet
+    with pytest.raises(OSError, match="No internet"):
+        await read(e, "/other")
+    with pytest.raises(OSError, match="No internet"):
+        await e.receive("/new", stream(b"x"), 1)
+    e.manifest.move("/kept", "/renamed")
+    real = asyncio.sleep
+    monkeypatch.setattr(E.asyncio, "sleep", lambda s: real(min(s, 0.01)))
+    await until(lambda: not e.offline)
+    assert start.net.down == 0 and await read(e, "/other") == b"other"
+
+
+async def test_first_start_without_internet_keeps_trying(start, monkeypatch):
+    e = await start()
+    await e.set_app_key(*KEY)
+    await e.begin_phone("+919876543210")
+    await e.enter_code("111")
+    e.manifest.set_local("user", None)  # as after an update from a version that did not remember it
     await e.stop()
     start.net.down = 3
     real = asyncio.sleep

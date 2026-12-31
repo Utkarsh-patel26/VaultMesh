@@ -1,6 +1,7 @@
 """Moves file contents between byte streams and a carrier: splitting, sealing, caching, read-ahead."""
 
 import asyncio
+import errno
 import hashlib
 import os
 import uuid
@@ -18,6 +19,9 @@ MEMORY_BLOCKS = 64
 
 class Locked(Exception):
     """The file is sealed and this computer does not hold the key."""
+
+
+NO_INTERNET = "No internet connection. Only files kept on this computer open now."
 
 
 class Throttle:
@@ -139,6 +143,8 @@ class Cargo:
         self._fetching: dict[tuple, asyncio.Task] = {}
         self._warming: set[asyncio.Task] = set()
         self.up, self.down = Throttle(), Throttle()
+        self.offline = None  # files kept on this computer, see offline.py
+        self.reachable = lambda: True
 
     # ------------------------------------------------------------ out
 
@@ -214,6 +220,11 @@ class Cargo:
         if task is None:
             async def fetch() -> bytes:
                 try:
+                    if self.offline and (data := await self.offline.block(part, index)) is not None:
+                        self.cache.add(key, data, on_disk=False)
+                        return data
+                    if not self.reachable():
+                        raise OSError(errno.ENETDOWN, NO_INTERNET)
                     await self.down.wait(BLOCK)
                     data = await self.carrier.block(*key)
                     self.cache.add(key, data, on_disk=index in (0, last))

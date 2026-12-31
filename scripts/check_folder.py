@@ -58,7 +58,7 @@ def use(rt, tmp: Path, root: Path, mb: int) -> None:
     node = find("/movie.bin")
     say(p.returncode == 0 and node and node.size == mb * MB, f"cp in, {mb} MB in {time.monotonic() - began:.0f} s, "
         f"{len(node.parts) if node else 0} part(s), stored before cp ends {p.stderr}")
-    say(abs(os.stat(root / "movie.bin").st_mtime - 1.6e9) < 1, "the modified date is kept")
+    say(node and abs(node.mtime - 1.6e9) < 1, "the modified date is kept")
     p = sh('cp "$R/movie.bin" "$T/back.bin" & cat "$R/movie.bin" | cmp - "$T/movie.bin"; a=$?; wait $!; exit $a', **env)
     say(p.returncode == 0 and digest(tmp / "back.bin") == digest(big), f"two programs read it at once, identical {p.stderr}")
     p = sh('cp -r "$T/folder" "$R/" && diff -r "$T/folder" "$R/folder" && ls "$R/folder/sub" | wc -l', **env)
@@ -67,7 +67,7 @@ def use(rt, tmp: Path, root: Path, mb: int) -> None:
     say(p.returncode == 0, f"tar from the drive {p.stderr}")
     p = sh('cd "$R" && { echo one; echo two; } > a.txt && echo three >> a.txt && sed "s/two/2/" a.txt > b.txt && mv b.txt a.txt && cat a.txt', **env)
     say(p.stdout == "one\n2\nthree\n", f"shell redirects, append, replace by renaming: {p.stdout!r} {p.stderr}")
-    p = sh('cd "$R" && { head -c 70000000 "$T/movie.bin"; } > c.bin && cmp -n 70000000 c.bin "$T/movie.bin"', **env)
+    p = sh('cd "$R" && { head -c 70000000 "$T/movie.bin"; } > c.bin && head -c 70000000 "$T/movie.bin" | cmp - c.bin', **env)
     say(p.returncode == 0, f"a shell redirect of 70 MB {p.stderr}")
     p = sh('cd "$R" && mv folder/sub/n1.txt n1.txt && test ! -e folder/sub/n1.txt && test -s n1.txt && mv folder F2 && ls F2/sub | wc -l', **env)
     say(p.stdout.strip() == "49", f"move and rename {p.stderr}")
@@ -126,7 +126,7 @@ def crash(tmp: Path) -> None:
     """The app is killed, or told to stop. Neither may leave a folder nobody can open."""
     data, where = tmp / "data2", tmp / "mnt2"
     Config(data).update(label="TEST ONLY", mount_dir=str(where))
-    child = ("import sys,time;from pathlib import Path;from vaultmesh.runtime import Runtime;from vaultmesh.__main__ import leave_when_told;"
+    child = ("import sys,faulthandler;faulthandler.dump_traceback_later(15);from pathlib import Path;from vaultmesh.runtime import Runtime;from vaultmesh.__main__ import leave_when_told;"
              "import threading;done=threading.Event();rt=Runtime(Path(sys.argv[1]),True);leave_when_told(rt);rt.start();"
              "rt.server.on_quit=done.set;rt.call(rt.engine.drive.mount());print('up',flush=True);done.wait();rt.stop()")
     for sig, title in ((signal.SIGKILL, "a killed app does not block the next start"), (signal.SIGTERM, "being told to stop unmounts")):

@@ -1,0 +1,135 @@
+"""Daily copies of the file list on this computer, going back to one of them, and saving everything to a folder.
+
+Going back restores the list, not lost bytes: files whose messages were already deleted from Telegram are reported.
+"""
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+
+from .manifest import Node, safe_name
+
+EVERY = 86400
+NAME = re.compile(r"^\d{4}-\d\d-\d\d \d{6}\.stow$")
+
+
+class History:
+    def __init__(self, engine):
+        self.e, self.m = engine, engine.manifest
+
+    @property
+    def folder(self) -> Path:
+        return self.e.config.root / "lists"
+
+    def rows(self) -> list[dict]:
+        files = [f for f in self.folder.glob("*.stow") if NAME.match(f.name)] if self.folder.exists() else []
+        return [{"name": f.name, "at": time.mktime(time.strptime(f.stem, "%Y-%m-%d %H%M%S")), "size": f.stat().st_size}
+                for f in sorted(files, reverse=True)]
+
+    async def tend(self) -> None:
+        rows = self.rows()
+        if not self.e.locked and self.e.config["list_backups"] and (not rows or time.time() - rows[0]["at"] >= EVERY):
+            self.save()
+
+    def save(self, always: bool = False) -> str | None:
+        """Sealed when there is a vault, like the copy on Telegram. Skipped when nothing changed since the last one."""
+        mark = hashlib.sha256(json.dumps(self.m.export()["nodes"]).encode()).hexdigest()
+        if not always and mark == self.m.local("list_mark") and self.rows():
+            return None
+        self.folder.mkdir(exist_ok=True)
+        at = time.time()
+        while (f := self.folder / time.strftime("%Y-%m-%d %H%M%S.stow", time.localtime(at))).exists():
+            at += 1
+        tmp = f.with_suffix(".tmp")
+        tmp.write_bytes(self.e._pack())
+        tmp.replace(f)
+        self.m.set_local("list_mark", mark)
+        for old in self.rows()[max(1, self.e.config["list_backups"]):]:
+            (self.folder / old["name"]).unlink(missing_ok=True)
+        return f.name
+
+    def restore(self, name: str) -> dict:
+        self.e._check_writable()
+        if not NAME.match(name) or not (self.folder / name).exists():
+            raise ValueError("That copy of the file list is no longer there.")
+        foreign = self.e._foreign_vault
+        try:
+            data = self.e._unpack((self.folder / name).read_bytes())
+        finally:
+            self.e._foreign_vault = foreign
+        if data is None:
+            raise ValueError("That copy was sealed with a different vault.")
+        self.save(always=True)  # so this step can be undone the same way
+        out = self.m.rewind(data)
+        self.e.log(f"The file list is back to {name[:10]}: {out['restored']} item(s) restored, {out['removed']} moved to the trash, "
+                   f"{len(out['missing'])} no longer on Telegram.")
+        return out | {"missing": out["missing"][:200], "missing_count": len(out["missing"])}
+
+    # ------------------------------------------------------------ everything to a folder
+
+    async def export(self, path: str, target: str, transfer) -> dict:
+        """Save files as ordinary files. Run it again to continue: what is already there is skipped."""
+        top, root = self.m.need(path), Path(target).expanduser()
+        if not root.is_absolute():
+            raise ValueError("Give the full path of a folder.")
+        drive = self.e.drive.mounted
+        if drive and os.path.normcase(str(root)).startswith(os.path.normcase(drive)):
+            raise ValueError("Choose a folder that is not on this drive.")
+        todo, saved, skipped, failed = [], 0, 0, []
+
+        def place(folder: Node, where: Path):
+            used = set()
+            for n in self.m.children(folder.id):
+                name = safe_name(n.name) if sys.platform == "win32" else n.name.replace("/", "_")
+                while name.casefold() in used:
+                    name = "_" + name
+                used.add(name.casefold())
+                if n.is_dir:
+                    place(n, where / name)
+                else:
+                    todo.append((n, where / name))
+        place(top, root) if top.is_dir else todo.append((top, root / safe_name(top.name)))
+
+        def same(n: Node, f: Path) -> bool:
+            try:
+                st = f.stat()
+            except OSError:
+                return False
+            return st.st_size == n.size and abs(st.st_mtime - n.mtime) < 2.5
+        here = await asyncio.to_thread(lambda: [same(n, f) for n, f in todo])
+        await asyncio.to_thread(root.mkdir, parents=True, exist_ok=True)
+        need = sum(n.size for (n, _), ok in zip(todo, here, strict=True) if not ok)
+        if shutil.disk_usage(root).free < need + (256 << 20):
+            raise OSError(f"The folder needs {need / (1 << 30):.1f} GB of free space.")
+        transfer.total = need
+        for (n, f), ok in zip(todo, here, strict=True):
+            if ok:
+                skipped += 1
+                continue
+            begun = transfer.done
+            tmp = f.with_name(f.name + ".partial")
+            try:
+                await asyncio.to_thread(f.parent.mkdir, parents=True, exist_ok=True)
+                with open(tmp, "wb") as out:
+                    async for chunk in self.e.cargo.fetch(n.parts, 0, n.size):
+                        await self.e.gate(transfer)
+                        await asyncio.to_thread(out.write, chunk)
+                        transfer.done += len(chunk)
+                        self.e.emit()
+                os.utime(tmp, (n.mtime, n.mtime))
+                tmp.replace(f)
+                saved += 1
+            except Exception as e:  # noqa: BLE001 - one bad file must not stop the rest
+                failed.append(self.m.path_of(n))
+                transfer.done = begun + n.size
+                self.e.fail(f"Could not save {n.name}", e)
+            finally:
+                tmp.unlink(missing_ok=True)
+        self.e.log(f"Saved {saved} file(s) to {root}, {skipped} were already there, {len(failed)} failed.", error=bool(failed))
+        return {"saved": saved, "skipped": skipped, "failed": failed[:100]}

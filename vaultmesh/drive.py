@@ -173,6 +173,16 @@ class Drive:
                 self.e.emit()
 
     async def _go_direct(self, target: str) -> None:
+        for left in (2, 1, 0):  # FUSE-T refuses for a moment while its helper for an earlier mount is still ending
+            try:
+                return await self._try_direct(target)
+            except OSError:
+                if sys.platform != "darwin" or not left:
+                    raise
+                await asyncio.sleep(1)
+                await asyncio.to_thread(_clear, target)
+
+    async def _try_direct(self, target: str) -> None:
         self._direct = m = Mount(self.e, target)
         deadline = time.monotonic() + 30
         while not await _is_mounted(target):

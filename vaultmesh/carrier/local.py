@@ -116,5 +116,11 @@ class LocalCarrier:
     async def pin(self, msg):
         pass
 
+    async def devices(self):
+        return [{"id": "0", "current": True, "app": "VaultMesh", "device": "This computer", "where": "", "active": time.time()}]
+
+    async def end_device(self, device_id):
+        raise ValueError("That device is no longer signed in.")
+
     async def close(self):
         pass

@@ -58,8 +58,12 @@ def choose(win, file: Path) -> None:
 
 
 def check(rt: Runtime, file: Path) -> str:
-    time.sleep(4)
+    while not (webview.windows and rt.server.on_quit):  # main() below limits the total time
+        time.sleep(0.2)
     win = webview.windows[0]
+    if not win.events.loaded.wait(40):
+        return "the window did not load"
+    time.sleep(1)
     pid, peak, began = browser_of(win), 0.0, time.monotonic()
     choose(win, file)
     while not (node := rt.engine.manifest.find("/" + file.name)):

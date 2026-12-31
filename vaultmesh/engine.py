@@ -4,6 +4,7 @@ import asyncio
 import gzip
 import json
 import logging
+import shutil
 import time
 import traceback
 import uuid
@@ -17,14 +18,18 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from . import sealing
-from .cargo import BlockCache, Cargo, Locked
+from .backup import Backups
+from .cargo import NO_INTERNET, BlockCache, Cargo, Locked
 from .carrier import MARK, SNAPSHOT, Gone, SignedOut
 from .carrier.local import LocalCarrier
 from .config import Config
 from .drive import Drive
 from .guard import Frozen, Surge, looks_encrypted, sampled, secret_in, suspicious_rename
 from .harbor import Harbor
+from .history import History
 from .manifest import Manifest, NotFound, WrongKind, ref, safe_name, split
+from .offline import Offline
+from .session import screen_locked
 
 MAGIC = b"STOW1\n"
 PULL_EVERY = 60
@@ -33,6 +38,10 @@ TEND_EVERY = 120
 CHECK_EVERY = 1800
 SWEEP_EVERY = 600
 SCRUB_EVERY = 900
+LISTS_EVERY = 3600
+OFFLINE_EVERY = 60
+RETRY_OFFLINE = 15
+WATCH_LOCK = 5
 
 
 @dataclass
@@ -46,10 +55,13 @@ class Transfer:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     started: float = field(default_factory=time.time)
     task: asyncio.Task | None = None
+    paused: bool = False
+    first: bool = False        # others of its kind wait for it
 
     def view(self) -> dict:
         return {"id": self.id, "path": self.path, "kind": self.kind, "total": self.total, "done": self.done,
-                "state": self.state, "error": self.error, "started": self.started}
+                "state": self.state, "error": self.error, "started": self.started,
+                "paused": self.paused, "first": self.first}
 
 
 class Cancelled(Exception):
@@ -67,6 +79,12 @@ class Engine:
         self.cargo: Cargo | None = None
         self.harbor = Harbor(self.manifest, self)
         self.drive = Drive(self)
+        self.offline_files = Offline(self, self.config.cache_root / "offline")
+        self.history = History(self)
+        self.backups = Backups(self)
+        self.paused = False          # every upload waits
+        self.touched = time.monotonic()
+        self._screen_seen = 0.0
         self.status = "signed-out"   # signed-out | connecting | qr | code | password | ready
         self.offline = False
         self.user: dict | None = None
@@ -86,6 +104,7 @@ class Engine:
         self._foreign_vault: dict | None = None
         self._jobs: set[asyncio.Task] = set()
         self._chores: asyncio.Task | None = None
+        self._apart: dict[str, asyncio.Task] = {}
         self._login: asyncio.Task | None = None
         self._due: dict[str, float] = {}
         self._file_log = logging.getLogger(f"vaultmesh.{id(self)}")
@@ -142,6 +161,9 @@ class Engine:
             "vault": {"exists": self.has_vault, "locked": self.locked, "seal": c["seal_uploads"]},
             "sync": {"pending": bool(self.manifest.local("dirty")), "at": self.manifest.local("synced_at"),
                      "error": self.sync_error},
+            "paused": self.paused, "recovery": bool((self._vault() or {}).get("recovery")),
+            "offline_files": {"busy": self.offline_files.busy, "bytes": self.offline_files.held, "count": len(self.offline_files.pins())},
+            "backups": {"rows": self.backups.rows(), "running": self.backups.running},
             "alerts": self.manifest.local("alerts", []), "frozen": len(self.frozen),
             "health": {"at": self.manifest.local("scrubbed_at"), "checked": len(self.manifest.local("checked", {}))},
             "imports": {"running": self.importing, "at": self.manifest.local("imported_at"),
@@ -149,7 +171,8 @@ class Engine:
             "settings": {k: c[k] for k in ("folder_channels", "letter", "label", "auto_mount", "write_mode",
                                            "write_cache_gb", "read_cache_mb", "trash_days", "import_auto", "import_mode",
                                            "import_minutes", "import_time", "start_hidden", "theme", "privacy", "read_only", "up_limit_kb",
-                                           "down_limit_kb", "scrub_mb_day")}
+                                           "down_limit_kb", "scrub_mb_day", "lock_minutes", "lock_with_screen",
+                                           "list_backups", "backup_minutes")}
             | {"cache_dir": str(c.cache_root), "data_dir": str(c.root), "api_id": c["api_id"]},
             "cache_bytes": self.cache.bytes, "log": list(self.lines)[-150:],
         }
@@ -191,6 +214,11 @@ class Engine:
                 await self._aboard()
                 return
             except (TimeoutError, OSError):  # no network yet: the session is still good
+                if self.config["hold"] and (who := self.manifest.local("user")) and who["id"] == self.config["account"]:
+                    self.offline, self.user, self.carrier = True, who, carrier  # it reconnects by itself
+                    carrier.assume_hold(self.config["hold"])
+                    await self._aboard()
+                    return
                 self.status = "connecting"
                 await carrier.close()
                 self.offline = True
@@ -303,22 +331,29 @@ class Engine:
         """Signed in: open the main channel, catch up with other computers, start chores, mount."""
         self.status = "connecting"
         self.emit()
-        if not self.demo:
+        if not self.demo and not self.offline:
             hold = await self.carrier.open_hold(self.config["hold"])
             self.config.update(hold=hold)
+            self.manifest.set_local("user", self.user)
         self.cargo = Cargo(self.carrier, self.cache, self._master)
+        self.cargo.offline, self.cargo.reachable = self.offline_files, lambda: not self.offline
         self._set_limits()
         self._check_lock()
         try:
-            await self.pull()
+            if not self.offline:
+                await self.pull()
         except (OSError, ValueError) as e:
             self.sync_error = str(e)
             self.fail("Could not read the saved file list", e)
         self.status = "ready"
-        self.log(f"Signed in as {self.user['name']}.")
+        self.log("No internet connection. Your files are listed, and those kept on this computer open." if self.offline
+                 else f"Signed in as {self.user['name']}.")
         now = time.monotonic()
         self._due = {"pull": now + PULL_EVERY, "tend": now + 10, "check": now + 300, "sweep": now + 60, "push": now + 2,
-                     "scrub": now + 600}
+                     "scrub": now + 600, "lists": now + 120, "keep": now + 20, "lock": now + WATCH_LOCK}
+        if self.offline:
+            self._due["pull"] = now + RETRY_OFFLINE
+        self.touched = time.monotonic()
         self._chores = asyncio.create_task(self._run_chores())
         if self.config["auto_mount"] and not self.demo and self.drive.ready():
             self.spawn(self.drive.mount(), "Could not mount the drive")
@@ -327,6 +362,9 @@ class Engine:
         if self.status == "ready" and self.manifest.local("dirty") and not self.locked:
             await self.exchange()  # raises if the file list cannot be saved, before anything is erased
         await self._stop_work(close=False)
+        await self.offline_files.clear()
+        self.config.update(backups=[])
+        shutil.rmtree(self.history.folder, ignore_errors=True)
         if self.carrier and not self.demo:
             await self.carrier.sign_out()
         self.carrier = None
@@ -365,6 +403,8 @@ class Engine:
             j.cancel()
         if self.cargo:
             self.cargo.close()
+        if self._jobs:  # let them close their files, but never let one of them keep the app from quitting
+            await asyncio.wait(self._jobs, timeout=5)
         self.status = "stopped"
         self.manifest.close()
         for h in list(self._file_log.handlers):
@@ -408,18 +448,74 @@ class Engine:
         if not (vault := self._vault()):
             raise ValueError("There is no vault to unlock.")
         master = await asyncio.to_thread(sealing.unwrap, vault, passphrase)
-        self.config.update(master_key=master.hex(), seal_uploads=True)
-        self._foreign_vault = None
-        self.locked = False
-        self.log("Vault unlocked on this computer.")
+        self._opened(master)
         self.spawn(self.exchange(), "Sync failed")
 
     async def vault_change(self, old: str, new: str) -> None:
         if not (vault := self._vault()) or self.locked:
             raise ValueError("Unlock the vault first.")
         master = await asyncio.to_thread(sealing.unwrap, vault, old)
-        self.manifest.share("vault", await asyncio.to_thread(sealing.wrap, master, new))
+        await self._rewrap(master, new)
         self.log("Vault passphrase changed.")
+
+    def _opened(self, master: bytes) -> None:
+        self.config.update(master_key=master.hex(), seal_uploads=self.manifest.local("seal_choice", True))
+        self._foreign_vault = None
+        self.locked, self.touched = False, time.monotonic()
+        self.log("Vault unlocked on this computer.")
+
+    async def _rewrap(self, master: bytes, passphrase: str) -> None:
+        was = self._vault() or {}
+        new = await asyncio.to_thread(sealing.wrap, master, passphrase)
+        self.manifest.share("vault", new | {k: was[k] for k in ("recovery",) if k in was})
+
+    async def vault_lock(self) -> None:
+        """Forget the key on this computer until the passphrase is entered again."""
+        if not self.has_vault or self.locked:
+            raise ValueError("There is no open vault to lock.")
+        if any(t.state == "active" for t in self.transfers.values()) or self.drive.unsaved():
+            raise ValueError("Files are still moving. Lock the vault when they are done.")
+        if self.manifest.local("dirty") and not self.offline:
+            with suppress(Exception):  # it is saved here and goes out after unlocking
+                async with asyncio.timeout(20):
+                    await self.exchange()
+        self.manifest.set_local("seal_choice", self.config["seal_uploads"])
+        self.config.update(master_key=None)
+        self.cache.clear()
+        self._check_lock()
+        self.log("Vault locked.")
+
+    async def vault_recovery_key(self, passphrase: str) -> str:
+        """A new recovery key; an earlier one stops working."""
+        if not (vault := self._vault()) or self.locked:
+            raise ValueError("Unlock the vault first.")
+        master = await asyncio.to_thread(sealing.unwrap, vault, passphrase)
+        text, stored = sealing.recovery_key(master)
+        self.manifest.share("vault", vault | {"recovery": stored})
+        self.log("A recovery key was made for the vault. Any earlier one no longer works.")
+        return text
+
+    async def vault_recover(self, key: str, passphrase: str) -> None:
+        if not (vault := self._vault()):
+            raise ValueError("There is no vault to unlock.")
+        master = sealing.recover(vault, key)
+        if len(passphrase) < sealing.MIN_PASSPHRASE:
+            raise ValueError(f"Use at least {sealing.MIN_PASSPHRASE} characters for the new passphrase.")
+        self._opened(master)
+        await self.pull()  # the newest list first, so ours is based on it
+        await self._rewrap(master, passphrase)
+        self.log("The vault was opened with the recovery key and has a new passphrase.")
+
+    async def _watch_lock(self) -> None:
+        minutes, now = self.config["lock_minutes"], time.monotonic()
+        if not self.has_vault or self.locked or not (minutes or self.config["lock_with_screen"]):
+            return
+        if any(t.state == "active" for t in self.transfers.values()):
+            self.touched = now
+        idle = minutes and now - self.touched > minutes * 60
+        if idle or self.config["lock_with_screen"] and await asyncio.to_thread(screen_locked):
+            with suppress(ValueError):  # something is still moving
+                await self.vault_lock()
 
     def vault_seal(self, on: bool) -> None:
         if on and (not self.has_vault or self.locked):
@@ -541,7 +637,11 @@ class Engine:
                 "tend": (self.harbor.tend_folders, TEND_EVERY, "Could not update channel folders"),
                 "check": (self.harbor.notice_deletions, CHECK_EVERY, "Could not check for deleted messages"),
                 "sweep": (self.sweep, SWEEP_EVERY, "Could not clean up"),
-                "scrub": (self.scrub, SCRUB_EVERY, "Could not check stored files")}
+                "scrub": (self.scrub, SCRUB_EVERY, "Could not check stored files"),
+                "lists": (self.history.tend, LISTS_EVERY, "Could not save a copy of the file list"),
+                "keep": (self.offline_files.tend, OFFLINE_EVERY, "Could not keep files on this computer"),
+                "lock": (self._watch_lock, WATCH_LOCK, "Could not lock the vault")}
+        apart = {"keep", "lock", "lists"}  # may take long, or must not wait for something that does
         while True:
             await asyncio.sleep(1)
             now = time.monotonic()
@@ -549,17 +649,34 @@ class Engine:
                 if self._due.get(name, float("inf")) > now or (self.locked and name != "pull"):
                     continue
                 self._due[name] = now + every if every else float("inf")
+                if name in apart:
+                    if name not in self._apart or self._apart[name].done():
+                        self._apart[name] = self.spawn(fn(), what)
+                    continue
+                if self.offline and name != "pull":
+                    self._due[name] = now + RETRY_OFFLINE
+                    continue
                 try:
                     async with self._chores_lock:
                         await fn()
-                    self.offline = False
+                    if self.offline and name == "pull":
+                        self.offline = False
+                        self.log("Connected to Telegram again.")
                 except SignedOut as e:
                     self.spawn(self._dropped(str(e)), "Sign-out failed")
                     return
+                except (ConnectionError, TimeoutError) as e:
+                    if not self.offline:
+                        self.log(f"The connection to Telegram is gone ({e or type(e).__name__}). Trying again until it is back.", error=True)
+                    self.offline = True
+                    self._due[name] = time.monotonic() + RETRY_OFFLINE
+                    self.emit()
                 except Exception as e:  # noqa: BLE001
                     self.fail(what, e)
                     self._due[name] = time.monotonic() + max(every, 60)
-            if self.config["import_auto"] and not self.locked and self.harbor.sources() and time.time() >= self.next_import():
+            if self.backups.due() and not (self.offline or self._needs_attention() or self.config["read_only"]):
+                self.spawn(self.backups.run(), "Backup failed")
+            if self.config["import_auto"] and not self.locked and not self.offline and self.harbor.sources() and time.time() >= self.next_import():
                 if not self.importing:
                     self.start_import()
 
@@ -642,6 +759,9 @@ class Engine:
     async def receive(self, path: str, source: AsyncIterator[bytes], total: int | None, mtime: float | None = None):
         """Store a file at `path`. It appears on the drive only once Telegram has all of it."""
         self._check_writable()
+        if self.offline and total != 0:
+            raise OSError(NO_INTERNET)
+        self.touched = time.monotonic()
         path = "/" + "/".join(split(path))
         if self._refused.pop(path, 0) > time.time():
             raise Cancelled("This upload was cancelled.")
@@ -666,7 +786,7 @@ class Engine:
 
         async def work() -> list[dict]:
             chat = await self.harbor.chat_for(path)
-            return await self.cargo.stow(sampled(source, head), total, path, chat, self.config["seal_uploads"], progress)
+            return await self.cargo.stow(self._paced(sampled(source, head), t), total, path, chat, self.config["seal_uploads"], progress)
 
         t.task = asyncio.create_task(work())
         self.emit()
@@ -696,6 +816,50 @@ class Engine:
         secs = max(time.time() - t.started, 0.01)
         self.log(f"Stored {path} ({size / 1048576:.1f} MB, {size / 1048576 / secs:.1f} MB/s).")
         return node
+
+    async def gate(self, t: Transfer) -> None:
+        """Holds a transfer while it is paused or another one goes first."""
+        while t.paused or (self.paused and t.kind == "up") or (not t.first and any(
+                o.first and o.state == "active" and not o.paused and o.kind == t.kind for o in self.transfers.values())):
+            await asyncio.sleep(0.2)
+
+    async def _paced(self, source: AsyncIterator[bytes], t: Transfer) -> AsyncIterator[bytes]:
+        async for chunk in source:
+            await self.gate(t)
+            yield chunk
+
+    def pause(self, on: bool, transfer_id: str | None = None) -> None:
+        if transfer_id is None:
+            self.paused = on
+        elif t := self.transfers.get(transfer_id):
+            t.paused = on
+        self.emit()
+
+    def prefer(self, transfer_id: str, on: bool) -> None:
+        for t in self.transfers.values():
+            t.first = on and t.id == transfer_id
+        self.emit()
+
+    def save_copy(self, path: str, folder: str) -> None:
+        """Export files to an ordinary folder, in the background."""
+        self._need_ready()
+        self.manifest.need(path)
+        if any(t.kind == "save" for t in self.transfers.values() if t.state == "active"):
+            raise ValueError("A copy is being saved already.")
+        t = Transfer(path, "save", None)
+        self.transfers[t.id] = t
+
+        async def run():
+            try:
+                await self.history.export(path, folder, t)
+            except Exception as e:
+                t.state, t.error = "failed", str(e) or type(e).__name__
+                raise
+            finally:
+                if t.state != "failed":
+                    self.transfers.pop(t.id, None)
+                self.emit()
+        t.task = self.spawn(run(), "Could not save the copy")
 
     # ------------------------------------------------------------ watching over the files
 
@@ -859,6 +1023,7 @@ class Engine:
 
     async def read(self, node, start: int, end: int) -> AsyncIterator[bytes]:
         self._need_ready()
+        self.touched = time.monotonic()
         t = Transfer(self.manifest.path_of(node), "down", end - start)
         try:
             async for data in self.cargo.fetch(node.parts, start, end):
@@ -885,6 +1050,8 @@ class Engine:
             "write_cache_gb": lambda v: min(500, max(1, int(v))), "read_cache_mb": lambda v: min(102400, max(0, int(v))),
             "trash_days": lambda v: min(365, max(0, int(v))), "import_minutes": lambda v: min(1440, max(5, int(v))),
             "import_time": lambda v: datetime.strptime(v, "%H:%M").strftime("%H:%M"),
+            "lock_minutes": lambda v: min(1440, max(0, int(v))), "lock_with_screen": bool,
+            "list_backups": lambda v: min(365, max(0, int(v))), "backup_minutes": lambda v: min(1440, max(1, int(v))),
             "theme": lambda v: safe_name(str(v))[:20], "cache_dir": lambda v: _folder(v),
             "mount_dir": lambda v: str(Path(v).expanduser().absolute()) if v else None,
         }
@@ -898,6 +1065,7 @@ class Engine:
             await self.drive.unmount()  # refuses while uploads are waiting in the write cache
         self.config.update(**clean)
         if "cache_dir" in clean:
+            await self.offline_files.move(self.config.cache_root / "offline")
             self.cache.clear()
             self.cache = BlockCache(self.config.cache_root / "blocks", self.config["read_cache_mb"] << 20)
             if self.cargo:

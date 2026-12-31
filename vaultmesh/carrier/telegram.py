@@ -154,6 +154,26 @@ class TelegramCarrier:
     async def enter_password(self, password: str) -> None:
         await self.client.sign_in(password=password)
 
+    async def devices(self) -> list[dict]:
+        """Everything signed in to this Telegram account, this app included."""
+        got = await self._call(lambda: self.client(functions.account.GetAuthorizationsRequest()))
+        return [{"id": str(a.hash), "current": bool(a.current), "app": f"{a.app_name} {a.app_version}".strip(),
+                 "device": " ".join(x for x in (a.device_model, a.platform) if x), "where": a.country,
+                 "active": a.date_active.timestamp()} for a in got.authorizations]
+
+    async def end_device(self, device_id: str) -> None:
+        try:
+            await self._call(lambda: self.client(functions.account.ResetAuthorizationRequest(int(device_id))))
+        except errors.FreshResetAuthorisationForbiddenError:
+            raise ValueError("Telegram allows this only 24 hours after signing in here. Until then, use Telegram on your "
+                             "phone: Settings, Devices.") from None
+        except errors.HashInvalidError:
+            raise ValueError("That device is no longer signed in.") from None
+
+    def assume_hold(self, saved: dict) -> None:
+        """Without internet: the main channel is the one we used last time."""
+        self._peers["hold"] = types.InputPeerChannel(saved["id"], saved["hash"])
+
     async def sign_out(self) -> None:
         await self.client.log_out()
 
