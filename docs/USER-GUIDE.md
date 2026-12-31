@@ -120,6 +120,16 @@ The *preview cache on disk* is off by default. Turning it on makes icons and vid
 
 Closing the window leaves VaultMesh in the tray and the drive mounted. Quit from the tray icon or Settings.
 
+### Marks on icons
+
+In Settings, *Drive*, *Show marks on icons in File Explorer*: a green tick for files kept on this computer, a blue arrow while a file is sent, red for a
+conflict. Windows asks for permission once, and shows them after you sign in again.
+
+### New versions
+
+Only in the packaged app, in Settings, *Updates*. Enter the folder or https address where you put new versions; `packaging/README.md` says how to
+make them. The version before stays, so you can go back.
+
 ### Drives for single folders
 
 In Settings, *Drive*, *Add one*: a folder gets a letter of its own. It follows the folder when you rename it. Removing the drive keeps the files.

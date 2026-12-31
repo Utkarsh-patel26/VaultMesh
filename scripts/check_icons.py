@@ -1,6 +1,7 @@
 """Registers the Explorer extension for real, lets Windows draw with it and removes it. For throwaway computers with administrator rights:
 uv run python scripts/check_icons.py yes-change-this-computer"""
 
+# ruff: noqa: ASYNC221 - nothing else runs meanwhile
 import asyncio
 import ctypes
 import subprocess
