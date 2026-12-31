@@ -41,4 +41,5 @@ To look around without an account: `uv run vaultmesh --demo`
 - [User guide](docs/USER-GUIDE.md): every feature, setting, shortcut and command
 - [Architecture](docs/ARCHITECTURE.md): how it works, data formats, design decisions
 - [Progress](PROGRESS.md): what is done, what is verified, what is next
+- [Features](docs/FEATURES.md): all 160 planned features and their state
 - [AGENTS.md](AGENTS.md): instructions for a coding assistant picking up the work
