@@ -18,33 +18,79 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - run: sudo apt-get update -q && sudo apt-get install -yq fuse3 libegl1
+      - run: sudo apt-get update -q && sudo apt-get install -yq fuse3 libegl1 ffmpeg
       - run: uv sync --frozen --all-extras
       - run: uv run vaultmesh setup
       - run: uv run python scripts/check.py
       - run: uv run python scripts/check_folder.py
 
-  server:  # the container, started with pretend storage
+  server:  # the container with pretend storage, on the processor of a Raspberry Pi too, and Grafana reading its numbers
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-latest, ubuntu-24.04-arm] }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -f deploy/Dockerfile -t vaultmesh .
-      - run: |
+      - run: docker build -q -f deploy/Dockerfile -t vaultmesh .
+      - name: Start both, sign in, store a file
+        run: |
           docker run -d --name real --network host --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -v state:/state vaultmesh
-          docker run -d --name demo --network host --cap-drop ALL --entrypoint sh vaultmesh -c "exec vaultmesh --demo --port 8766 serve"
-          sleep 12
-          for port in 8765 8766; do test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$port/)" = 401; done
-          ticket=$(docker exec demo python -c "import json,glob;print(json.load(open(glob.glob('/home/vaultmesh/**/running.json',recursive=True)[0]))['ticket'])")
+          docker run -d --name demo --network host --cap-drop ALL --entrypoint sh vaultmesh -c "exec vaultmesh --demo --port 8766 serve >/dev/null"
+          for port in 8765 8766; do
+            for i in $(seq 40); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$port/)" = 401 ] && break; sleep 1; done
+            [ "$i" -lt 40 ]
+          done
+          ticket=$(docker exec demo python -c "import json,glob;print(json.load(open(glob.glob('/home/vaultmesh/**/running.json',recursive=True,include_hidden=True)[0]))['ticket'])")
+          echo "::add-mask::$ticket"
           curl -sf -c jar -L "http://127.0.0.1:8766/?ticket=$ticket" -o /dev/null
           echo hello > a.txt
           curl -sf -b jar -T a.txt "http://127.0.0.1:8766/api/file?path=/a.txt"
           test "$(curl -sf -b jar 'http://127.0.0.1:8766/api/file?path=/a.txt')" = hello
+          curl -sf -b jar -H 'Content-Type: application/json' -d '{"name":"prometheus"}' http://127.0.0.1:8766/api/do/make-key | python3 -c "import json,sys;print(json.load(sys.stdin)['key'],end='')" > key
+      - name: Grafana
+        run: |
+          printf 'global: {scrape_interval: 2s}\nscrape_configs:\n  - job_name: vaultmesh\n    metrics_path: /api/metrics\n    authorization: {credentials_file: /key}\n    static_configs: [{targets: ["127.0.0.1:8766"]}]\n' > prometheus.yml
+          chmod 644 key prometheus.yml
+          docker run -d --network host -v $PWD/prometheus.yml:/etc/prometheus/prometheus.yml -v $PWD/key:/key prom/prometheus:v3
+          docker run -d --network host grafana/grafana:13.0-slim
+          python3 scripts/check_grafana.py http://127.0.0.1:3000 http://127.0.0.1:9090
+      - name: Stop cleanly
+        run: |
           docker stop -t 30 real demo
           test "$(docker inspect -f '{{.State.ExitCode}}' real)" != 137
       - if: always()
-        run: docker logs real; docker logs demo 2>&1 | grep -v ticket
+        run: docker logs real; docker logs demo 2>&1 | tail -30
+
+  storage:  # real S3 and SFTP servers instead of Telegram
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      RCLONE_CONFIG_MINIO_TYPE: s3
+      RCLONE_CONFIG_MINIO_PROVIDER: Minio
+      RCLONE_CONFIG_MINIO_ENDPOINT: http://127.0.0.1:9000
+      RCLONE_CONFIG_MINIO_ACCESS_KEY_ID: throwaway
+      RCLONE_CONFIG_MINIO_SECRET_ACCESS_KEY: throwaway-word
+      RCLONE_CONFIG_SSH_TYPE: sftp
+      RCLONE_CONFIG_SSH_HOST: 127.0.0.1
+      RCLONE_CONFIG_SSH_KEY_FILE: /home/runner/.ssh/id_ed25519
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen && uv run vaultmesh setup
+      - run: |
+          go install github.com/minio/minio@latest  # no longer published ready-made
+          MINIO_ROOT_USER=throwaway MINIO_ROOT_PASSWORD=throwaway-word ~/go/bin/minio server --address 127.0.0.1:9000 ~/minio > minio.txt 2>&1 &
+          mkdir -p ~/.ssh ~/vm && chmod 700 ~/.ssh ~
+          ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/id_ed25519
+          cp ~/.ssh/id_ed25519.pub ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+          sudo systemctl start ssh
+          rclone=$(uv run python -c "from vaultmesh import tools; from pathlib import Path; print(tools.rclone_path(Path('.')))")
+          sleep 3
+          "$rclone" mkdir MINIO:vaultmesh
+          uv run python scripts/check_storage.py MINIO:vaultmesh SSH:vm
 
   mac:
     if: inputs.mac
@@ -53,6 +99,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
+      - run: brew install ffmpeg
       - run: brew install --cask macos-fuse-t/homebrew-cask/fuse-t || brew install --cask fuse-t
       - run: ls -la /usr/local/lib | grep -i fuse
       - run: uv sync --frozen --all-extras

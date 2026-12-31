@@ -6,6 +6,7 @@ import os
 import random
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 from conftest import stream, until
@@ -642,7 +643,7 @@ async def test_a_folder_passphrase_and_windows_hello(page, monkeypatch):
     from vaultmesh import hello
     device = Hello()
     monkeypatch.setattr(hello, "_Windows", lambda: device)
-    monkeypatch.setattr(hello.sys, "platform", "win32")
+    monkeypatch.setattr(hello, "sys", SimpleNamespace(platform="win32"))
     e.keys.hello_there = True
     await e.vault_create("long enough")
     await page.keyboard.press("7")

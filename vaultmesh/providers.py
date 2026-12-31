@@ -81,13 +81,13 @@ class RcloneCarrier(StoreCarrier):
             raise ValueError("Give a remote from your rclone configuration and a folder, like mybucket:vaultmesh.")
         if not (exe := tools.rclone_path(root)):
             raise ValueError("rclone is missing. Get it from the Drive panel, or run: vaultmesh setup")
-        from .drive import _free_port, _tie_to_us
-        port, user, word = _free_port(), "vaultmesh", secrets.token_urlsafe(24)
+        from . import drive
+        port, user, word = drive._free_port(), "vaultmesh", secrets.token_urlsafe(24)
         proc = await asyncio.create_subprocess_exec(
             str(exe), "serve", "webdav", remote, "--addr", f"127.0.0.1:{port}", "--vfs-cache-mode=off", "--log-level=ERROR",
             env={**os.environ, "RCLONE_USER": user, "RCLONE_PASS": word}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
-        job = _tie_to_us(proc.pid) if WINDOWS else None
+        job = drive._tie_to_us(proc.pid) if WINDOWS else None
         client = aiohttp.ClientSession(headers={"Authorization": aiohttp.encode_basic_auth(user, word)},
                                        timeout=aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=300))
         blobs = WebDAV(client, f"http://127.0.0.1:{port}/")
