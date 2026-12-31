@@ -290,3 +290,28 @@ async def test_safety_offline_and_player(page, tmp_path):
     await shot(page, "paused")
     await page.click("text=Resume uploads")
     await job
+
+
+async def test_a_slow_answer_does_not_replace_the_folder_opened_after_it(page):
+    await page.dblclick(".item >> text=Trips")
+    await page.wait_for_selector(".item >> text=a.txt")
+    slow, answered = [], asyncio.Event()
+
+    async def hold(route):
+        if slow:
+            return await route.continue_()
+        slow.append(route)
+        answer = await route.fetch()
+        await asyncio.sleep(1)
+        await route.fulfill(response=answer)
+        answered.set()
+    await page.route("**/api/list?path=%2FTrips", hold)
+    page.engine.manifest.mkdir("/Elsewhere")  # any change makes the page ask for its folder again
+    page.engine.revision += 1
+    page.engine.emit()
+    await until(lambda: slow)
+    await page.keyboard.press("Backspace")
+    await page.wait_for_selector(".item >> text=budget.xlsx")
+    await answered.wait()
+    await page.wait_for_timeout(300)
+    assert await page.locator(".item >> text=budget.xlsx").count() == 1

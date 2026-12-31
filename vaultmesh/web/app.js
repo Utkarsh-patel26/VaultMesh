@@ -300,12 +300,18 @@ function lockedTile() {
 
 // ---------------------------------------------------------------- files
 
-async function load(path = F.path) {
+let loads = 0, going = null;  // only the newest request counts; a refresh meanwhile asks for the folder being opened
+async function load(path = going ?? F.path) {
+  const turn = ++loads;
+  going = path;
   const url = F.query ? `/api/list?q=${encodeURIComponent(F.query)}` : `/api/list?path=${encodeURIComponent(path)}`;
-  const r = await fetch(url);
+  const r = await fetch(url).catch(() => null), data = await r?.json().catch(() => null);
+  if (turn !== loads) return;
+  going = null;
+  if (!data) return;  // the connection notice says why
   if (r.status === 404 && path !== "/") return open("/");
-  if (!r.ok) return toast((await r.json()).error, true);
-  const data = await r.json(), moved = path !== F.path || F.seen === null;
+  if (!r.ok) return toast(data.error, true);
+  const moved = path !== F.path || F.seen === null;
   const names = new Set(data.rows.map((x) => x.id));
   F.fresh = moved || F.query ? new Set() : new Set([...names].filter((x) => !F.seen.has(x)));
   Object.assign(F, { rows: data.rows, seen: names, path: data.path || path });
