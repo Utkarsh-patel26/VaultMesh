@@ -130,3 +130,37 @@ async def test_live_state(srv, ui):
         while True:
             if (await ws.receive_json(timeout=5))["log"][-1]["text"] == "ping":
                 break
+
+
+async def test_a_file_can_arrive_in_pieces(srv, ui):
+    data = bytes(range(256)) * 12_000
+    step = 1_000_000
+
+    async def send(key, at, name="big.bin", size=3_072_000, body=None):
+        q = {"path": f"/{name}", "id": key, "at": at, "size": size, "keep": 1, "mtime": 1700000000}
+        return await ui.put("/api/file", params=q, data=data[at:at + step] if body is None else body)
+
+    for at in range(0, len(data), step):
+        assert srv.e.manifest.find("/big.bin") is None  # visible only when complete
+        r = await send("a", at)
+        assert r.status == 200
+    assert (await r.json())["size"] == len(data)
+    assert await read(srv.e, "/big.bin") == data and srv.e.manifest.need("/big.bin").mtime == 1700000000
+    assert (await send("empty", 0, "empty.txt", 0, b"")).status == 200 and srv.e.manifest.need("/empty.txt").size == 0
+
+    assert (await send("b", 0, "gap.bin")).status == 200
+    assert (await send("b", 2 * step, "gap.bin")).status == 400  # a piece went missing
+    assert (await send("c", step, "late.bin")).status == 400  # never started
+    assert (await send("d", 0, "long.bin", 10)).status == 400  # more than was announced
+    assert not [n for n in ("/gap.bin", "/late.bin", "/long.bin") if srv.e.manifest.find(n)]
+
+
+async def test_a_window_that_vanishes_ends_its_upload(srv, ui, monkeypatch):
+    monkeypatch.setattr("vaultmesh.server.Inbox.IDLE", 0.2)
+    r = await ui.put("/api/file", params={"path": "/half.bin", "id": "x", "at": 0, "size": 5000}, data=b"1" * 1000)
+    assert r.status == 200
+    await asyncio.sleep(0.5)
+    assert [t.state for t in srv.e.transfers.values()] == ["failed"] and srv.e.manifest.find("/half.bin") is None
+    r = await ui.put("/api/file", params={"path": "/half.bin", "id": "x", "at": 1000, "size": 5000}, data=b"1" * 1000)
+    assert r.status >= 400 and "stopped sending" in (await r.json())["error"]
+    assert not srv._inboxes

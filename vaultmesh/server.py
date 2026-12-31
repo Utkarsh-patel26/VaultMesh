@@ -25,10 +25,47 @@ CSP = ("default-src 'self'; img-src 'self' data: blob:; media-src 'self'; frame-
        "connect-src 'self' ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; frame-ancestors 'self'")
 
 
+class Inbox:
+    """One upload arriving as several requests. WebView2 holds each whole request body in memory, many times
+    over, so the page must never send a large file as a single one."""
+
+    IDLE = 90  # seconds without a new piece before the upload is given up
+
+    def __init__(self, size: int):
+        self.size, self.got = size, 0
+        self._queue: asyncio.Queue[bytes] = asyncio.Queue(8)
+        self.task: asyncio.Task | None = None
+
+    async def source(self):
+        left = self.size
+        while left > 0:
+            try:
+                chunk = await asyncio.wait_for(self._queue.get(), self.IDLE)
+            except TimeoutError:
+                raise OSError("The window stopped sending this file. Upload it again.") from None
+            left -= len(chunk)
+            yield chunk
+
+    async def put(self, chunk: bytes) -> None:
+        """Waits while Telegram is slower than the page; raises what the upload raised if it has ended."""
+        if self.got + len(chunk) > self.size:
+            raise ValueError("The file changed while it was being uploaded.")
+        self.got += len(chunk)
+        putting = asyncio.ensure_future(self._queue.put(chunk))
+        try:
+            await asyncio.wait({putting, self.task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            putting.cancel()
+        if self.task.done() and self.got < self.size:
+            await self.task
+            raise ValueError("This upload has already ended.")
+
+
 class Server:
     def __init__(self, engine: Engine):
         self.e, self.m = engine, engine.manifest
         self.ticket = secrets.token_urlsafe(32)
+        self._inboxes: dict[str, Inbox] = {}
         self.on_show = lambda: None
         self.on_quit = None
         self.on_pick_folder = None
@@ -177,13 +214,40 @@ class Server:
                                   "duplicates": [[row(n) for n in g] for g in self.m.duplicates()[:100]]})
 
     async def upload(self, request):
-        path = request.query["path"]
-        if "keep" in request.query and self.m.find(path):
+        """A whole file, or with `id`, `at` and `size` one piece of it. The last piece answers with the stored file."""
+        q = request.query
+        if "id" not in q:
+            n = await self._receive(q, request.content.iter_any(), request.content_length)
+            return web.json_response(self._row(n, self.m.path_of(n)))
+        key, at, size = q["id"], int(q["at"]), int(q["size"])
+        if at == 0 and key not in self._inboxes:
+            box = self._inboxes[key] = Inbox(size)
+            box.task = asyncio.create_task(self._receive(q, box.source(), size))
+            box.task.add_done_callback(lambda t: t.cancelled() or t.exception())  # the page may be gone by then
+        box = self._inboxes.get(key)
+        if box is None or box.got != at:
+            raise ValueError("This upload was interrupted. Upload the file again.")
+        try:
+            async for chunk in request.content.iter_any():
+                await box.put(chunk)
+            if box.got < size:
+                return web.json_response({"got": box.got})
+            n = await box.task
+        except BaseException:
+            box.task.cancel()
+            await asyncio.gather(box.task, return_exceptions=True)
+            self._inboxes.pop(key, None)
+            raise
+        del self._inboxes[key]
+        return web.json_response(self._row(n, self.m.path_of(n)))
+
+    async def _receive(self, query, source, size):
+        path = query["path"]
+        if "keep" in query and self.m.find(path):
             head, _, name = path.rpartition("/")
             path = f"{head}/{self.m.free_name(self.m.need(head or '/').id, name)}"
-        stamp = request.query.get("mtime")
-        n = await self.e.receive(path, request.content.iter_any(), request.content_length, float(stamp) if stamp else None)
-        return web.json_response(self._row(n, self.m.path_of(n)))
+        stamp = query.get("mtime")
+        return await self.e.receive(path, source, size, float(stamp) if stamp else None)
 
     async def chats(self, request):
         self.e._need_ready()

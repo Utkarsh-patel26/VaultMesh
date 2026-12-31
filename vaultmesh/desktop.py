@@ -2,6 +2,7 @@
 
 import sys
 import threading
+import time
 from pathlib import Path
 
 from .runtime import Runtime
@@ -50,9 +51,45 @@ def run(rt: Runtime, hidden: bool) -> None:
     from PIL import Image
 
     webview.settings["ALLOW_DOWNLOADS"] = True
-    window = webview.create_window("VaultMesh", rt.server.url, width=1240, height=800, min_size=(760, 520),
-                                   hidden=hidden, background_color="#18222c")
     quitting = threading.Event()
+    window = None
+    crashes: list[float] = []
+
+    def open_window(hidden: bool = False):
+        nonlocal window
+        window = webview.create_window("VaultMesh", rt.server.url, width=1240, height=800, min_size=(760, 520),
+                                       hidden=hidden, background_color="#18222c")
+        mine = window
+        window.events.closing += lambda: closing(mine)
+        window.events.loaded += lambda: watch(mine)
+
+    def watch(win):
+        """WebView2 leaves an empty window behind when its browser dies. Notice that and start over."""
+        if sys.platform != "win32" or getattr(win, "watched", False):
+            return
+        win.watched = True
+        from System import Func, Type
+        view = win.native.browser.webview
+
+        def failed(_, args):
+            kind = str(args.ProcessFailedKind)
+            if kind in ("BrowserProcessExited", "RenderProcessExited") and win is window and not quitting.is_set():
+                threading.Thread(target=recover, args=(win, kind), daemon=True).start()
+
+        def attach():
+            view.CoreWebView2.ProcessFailed += failed
+        win.native.Invoke(Func[Type](attach))
+
+    def recover(old, kind):
+        now = time.monotonic()
+        crashes[:] = [t for t in crashes if now - t < 60] + [now]
+        again = len(crashes) <= 3
+        rt.loop.call_soon_threadsafe(rt.engine.log, f"The window stopped working ({kind}). " + (
+            "It was opened again; uploads that were running in it must be repeated." if again
+            else "It keeps happening, so it stays closed. Quit from the tray icon and start VaultMesh again."), True)
+        if again:
+            open_window(hidden=not old.native.Visible)  # before the old one goes: the last window ends the app
+            old.destroy()
 
     def show(*_):
         window.show()
@@ -62,17 +99,17 @@ def run(rt: Runtime, hidden: bool) -> None:
         quitting.set()
         window.destroy()
 
-    def closing():
-        if quitting.is_set():
+    def closing(win):
+        if quitting.is_set() or win is not window:
             return True
-        window.hide()  # the drive keeps working from the tray
+        win.hide()  # the drive keeps working from the tray
         return False
 
     def pick():
         got = window.create_file_dialog(webview.FileDialog.FOLDER)
         return got[0] if got else None
 
-    window.events.closing += closing
+    open_window(hidden)
     rt.server.on_show, rt.server.on_quit, rt.server.on_pick_folder = show, quit_, pick
     tray = pystray.Icon("vaultmesh", Image.open(ICON), "VaultMesh", pystray.Menu(
         pystray.MenuItem("Open VaultMesh", show, default=True),

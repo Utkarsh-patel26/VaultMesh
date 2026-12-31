@@ -386,6 +386,7 @@ async function paste() {
 
 // uploads: two at a time, never overwriting
 const queue = [];
+const PIECE = 4 * 1024 * 1024; // the app window holds every request body in memory, so big files go in pieces
 let sending = 0;
 function upload(files, base = F.path) {
   for (const { file, rel } of files) queue.push({ file, path: join(base, rel) });
@@ -396,8 +397,14 @@ async function next() {
   if (!job) return;
   sending++;
   try {
-    const r = await fetch(fileUrl(job.path, `&keep=1&mtime=${job.file.lastModified / 1000}`), { method: "PUT", body: job.file, headers: { "Content-Type": "application/octet-stream" } });
-    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Upload failed");
+    const { file, path } = job, id = crypto.randomUUID();
+    let at = 0;
+    do {
+      const body = file.slice(at, at + PIECE);
+      const r = await fetch(fileUrl(path, `&keep=1&mtime=${file.lastModified / 1000}&id=${id}&at=${at}&size=${file.size}`), { method: "PUT", body, headers: { "Content-Type": "application/octet-stream" } });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Upload failed");
+      at += PIECE;
+    } while (at < file.size);
   } catch (e) { toast(`${job.file.name}: ${e.message}`, true); }
   sending--;
   next();
