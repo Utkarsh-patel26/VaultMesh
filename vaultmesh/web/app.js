@@ -3,6 +3,7 @@
 
 import { $, KIND, act, ask, button, call, check, chip, count, ext, fileUrl, h, join, newPassphrase, paint, parent, pickFolder, select, set, size, toast, when } from "./kit.js";
 import { stage, viewOf } from "./viewer.js";
+import { listsTile as playlistsTile, loadLibrary, photosTile, readTile, relatedList, renameMany, savedTile, tagLine } from "./library.js";
 import { bindings, combo, help, keepTile, programsTile, rebuildTile, shortcutsTile, sortTile, storageTile } from "./rules.js";
 
 // ---------------------------------------------------------------- state
@@ -13,7 +14,7 @@ const F = { path: "/", rows: [], sel: new Set(), at: 0, query: "", clip: null, s
 let trashRows = [], chats = null, chatsTurn = 0;
 const memo = new Map();
 
-const SPACES = [["files", "Files"], ["trash", "Trash"], ["sources", "Channels"], ["settings", "Settings"], ["log", "Log"], ["health", "Health"], ["safety", "Safety"]];
+const SPACES = [["files", "Files"], ["trash", "Trash"], ["sources", "Channels"], ["settings", "Settings"], ["log", "Log"], ["health", "Health"], ["safety", "Safety"], ["library", "Library"]];
 
 /** Re-render a region only when what it shows changed, so typing and scrolling are left alone. */
 function region(id, deps, render) {
@@ -49,7 +50,8 @@ function draw() {
     login: () => [loginTile()], locked: () => [lockedTile()],
     files: () => [filesTile(), previewTile(), movesTile()], trash: () => [trashTile()],
     sources: () => [folderTile(), importTile(), sortTile(S, region)],
-    settings: () => [driveTile(), copyTile(), storageTile(S, region), vaultTile(), themeTile(), shortcutsTile(S, region), programsTile(S, region), accountTile()], log: () => [logTile()], health: () => [integrityTile(), duplicatesTile(), biggestTile()],
+    library: () => [photosTile(LIB, region), savedTile(LIB, region), playlistsTile(LIB, region), readTile(LIB, region)],
+    settings: () => [driveTile(), copyTile(), storageTile(S, region), vaultTile(), themeTile(), shortcutsTile(S, region), programsTile(S, region), accountTile()], log: () => [logTile()], health: () => [integrityTile(), spaceTile(), duplicatesTile(), biggestTile()],
     safety: () => [backupTile(), keepTile(S, region), listsTile(), rebuildTile(S, region), saveTile(), lockTile(), devicesTile()],
   }[mode]();
   if (layout !== mode) {
@@ -64,6 +66,7 @@ function go(to) {
   if (to === "trash") loadTrash();
   if (to === "sources") loadChats();
   if (to === "health") loadHealth();
+  if (to === "library") loadLibrary(draw);
   if (to === "safety") loadSafety();
   if (to === "settings") call("autostart").then((r) => { auto = r.on; draw(); }).catch(() => {});
   draw();
@@ -79,6 +82,7 @@ function receive(state) {
     load();
     if (space === "trash") loadTrash();
     if (space === "health") loadHealth();
+    if (space === "library") loadLibrary(draw);
   }
   draw();
 }
@@ -418,7 +422,7 @@ function plan() {
   rows.sort((a, b) => b.w - a.w);
   const shown = rows.slice(0, 60);
   if (!shown.length) {
-    el.append(h("div.none", F.query ? [h("h2", "Nothing matches"), h("p.dim", `Nothing fits "${F.query}". Filters look like kind:photos, ext:pdf, size>10mb, after:2026-01-31, sealed:no, in:/Folder.`)]
+    el.append(h("div.none", F.query ? [h("h2", "Nothing matches"), h("p.dim", `Nothing fits "${F.query}". Filters look like kind:photos, ext:pdf, size>10mb, after:2026-01-31, sealed:no, in:/Folder, tag:holiday, text:invoice.`)]
       : [h("h2", "This folder is empty"), h("p.dim", "Drop files here, or press U to choose some.")]));
     return el;
   }
@@ -447,11 +451,15 @@ function filesTile() {
       : [h("button.plain", { onclick: () => open("/") }, S.settings.label),
         segs.map((s, i) => [h("i", "/"), h("button.plain", { onclick: () => open("/" + segs.slice(0, i + 1).join("/")) }, s)])];
     const tools = picked.length ? [h("span.dim", one ? "" : count(picked.length, "item")),
-      picked.some((r) => !r.dir) && button("Download", () => download(picked)), one && button("Rename", () => rename()),
+      picked.some((r) => !r.dir) && button("Download", () => download(picked)), one ? button("Rename", () => rename()) : button("Rename all", () => renameMany(picked, LIB)),
+      button("Tag", () => tagLine(picked, LIB)),
       button("Delete", () => remove(), "danger")]
       : [F.clip && !F.query && button("Paste", paste), !F.query && button("New folder", newFolder), !F.query && button("Upload", () => $("#pick").click(), "main")];
     const tile = h("section.tile", { "aria-label": "Files" },
-      h("div.top", h("div.crumbs", crumbs), h("div.row", tools)), plan(),
+      h("div.top", h("div.crumbs", crumbs), h("div.row", F.query && !picked.length && button("Keep this search", async () => {
+        const got = await ask({ title: "Keep this search", text: "It stays in Library, on every computer.", ok: "Keep it", fields: [{ label: "Name", value: F.query }] });
+        if (got) await act("keep-search", { name: got[0], query: F.query }, "Kept in Library");
+      }), tools)), plan(),
       h("div.list", { onclick: (e) => { if (e.target.classList.contains("list")) { F.sel.clear(); F.preview = null; draw(); } } },
         F.rows.map((r, i) => {
           const el = h("div.item", { draggable: true, class: [F.sel.has(r.path) && "on", i === F.at && "at",
@@ -462,7 +470,7 @@ function filesTile() {
               e.dataTransfer.setData("application/x-vaultmesh", JSON.stringify([...F.sel]));
             } },
             chip(r), h("span.name", r.name, F.query && h("small", parent(r.path))),
-            h("span.tag", [r.channel && "channel", r.sealed && "sealed", r.borrowed && "from a chat", r.offline && (r.offline === "here" ? "offline" : "fetching")].filter(Boolean).join(", ")),
+            h("span.tag", [r.tags?.map((t) => `#${t}`).join(" "), r.channel && "channel", r.sealed && "sealed", r.borrowed && "from a chat", r.offline && (r.offline === "here" ? "offline" : "fetching")].filter(Boolean).join(", ")),
             h("span", r.dir ? "" : size(r.size)), h("span", when(r.mtime)));
           if (r.dir) dropZone(el, r.path);
           return el;
@@ -474,7 +482,7 @@ function filesTile() {
 
 function previewTile() {
   const r = F.preview;
-  return region("preview", [r && [r.id, r.path, r.size, r.mtime, r.offline], !r && [S.stats, S.user?.name]], () => {
+  return region("preview", [r && [r.id, r.path, r.size, r.mtime, r.offline, r.tags], !r && [S.stats, S.user?.name]], () => {
     if (!r) {
       return h("section.tile", { "aria-label": "Overview" }, h("div.pad", h("h2", "Aboard"),
         h("p", `${count(S.stats.files, "file")} in ${count(S.stats.folders, "folder")}, ${size(S.stats.bytes)} in total.`),
@@ -496,7 +504,8 @@ function previewTile() {
             draw();
           })),
         r.offline && h("span.dim", r.offline === "here" ? `Kept on this computer, using ${size(r.size)} of its disk. Opens without internet.` : "Being kept on this computer. It opens without internet once it is complete."),
-        !r.dir && versionList(r)));
+        r.tags?.length > 0 && h("div.row", r.tags.map((t) => button(`#${t}`, () => search(`tag:"${t}"`), "plain"))),
+        !r.dir && versionList(r), !r.dir && relatedList(r, LIB)));
   });
 }
 
@@ -765,6 +774,17 @@ function duplicatesTile() {
   });
 }
 
+function spaceTile() {
+  const x = health?.space;
+  return region("space", [x], () => {
+    const row = (label, n, note) => h("div.row.spread", h("span", label, note && h("small.dim", ` ${note}`)), h("span", size(n)));
+    const all = x ? x.live + x.older : 0;
+    return h("section.tile", h("div.pad", h("h1", "Space"), !x ? h("p.dim", "Looking.") : [
+      row("Your files", x.live), x.older > 0 && row("Trash and earlier versions", x.older), x.shared > 0 && row("Saved by storing equal pieces once", x.shared), x.compressed > 0 && row("Saved by compression", x.compressed),
+      row("Stored on Telegram", x.stored, `in ${count(x.messages, "message")}`), all > 0 && x.stored < all && h("p.dim", `That is ${Math.round((1 - x.stored / all) * 100)}% less than the files themselves.`)]));
+  });
+}
+
 function biggestTile() {
   return region("biggest", [health?.biggest, S.settings.privacy], () => h("section.tile", h("div.pad", h("h1", "Biggest files"),
     h("div.chats", (health?.biggest || []).map((r) => fileRow(r, `${size(r.size)}, ${when(r.mtime)}`))))));
@@ -863,7 +883,7 @@ function commands() {
     ["Upload files", () => $("#pick").click(), "U"], ["New folder", newFolder, "N"], ["Sync now", () => act("sync", {}, "Synced")],
     S.drive.mounted ? ["Open the drive", () => act("open-drive")] : ["Mount the drive", () => act("mount")],
     S.drive.mounted && ["Unmount the drive", () => act("unmount")], ["Import from chats now", () => act("import-now")],
-    ["Recently opened files", () => search("is:recent")], ["Files you open most", () => search("is:frequent")], ["Large files you never open", () => search("is:forgotten")],
+    ["Keep a tag on the chosen files", () => chosen().length && tagLine(chosen(), LIB)], ["Recently opened files", () => search("is:recent")], ["Files you open most", () => search("is:frequent")], ["Large files you never open", () => search("is:forgotten")],
     [S.paused ? "Resume all uploads" : "Pause all uploads", () => act("pause", { on: !S.paused })],
     S.backups.rows.length > 0 && ["Back up folders now", () => act("backup-now", {}, "Backup started")],
     S.vault.exists && ["Lock the vault", () => act("vault-lock", {}, "Vault locked")],
@@ -873,6 +893,7 @@ function commands() {
   ].filter(Boolean);
 }
 
+const LIB = { get S() { return S; }, search: (q) => search(q), reveal: (p) => reveal(p), stage: (r, rows) => stage(r, rows, S), reload: async () => { await load(); F.preview = F.preview && F.rows.find((x) => x.id === F.preview.id) || null; draw(); }, chosen: () => chosen(), redraw: () => draw() };
 const search = (q) => { space = "files"; Object.assign(F, { query: q, sel: new Set(), at: 0, preview: null }); return load(); };
 function saveReport() {
   const a = h("a", { href: "/api/report", download: "vaultmesh-report.txt" });

@@ -154,6 +154,7 @@ class Manifest:
             "SELECT max(s) FROM (SELECT max(stamp) s FROM nodes UNION ALL SELECT max(stamp) FROM shared)").fetchone()[0]
         self.clock = Clock(device, last or "")
         self.on_change = lambda: None
+        self.lookup = None  # library.py: tags and contents, for search
         self._stats: dict | None = None
         born = self._now()
         self._root = Node(ROOT, "", "", "d", mtime=born, ctime=born)
@@ -246,7 +247,7 @@ class Manifest:
     def search(self, text: str, limit: int = 200) -> list[Node]:
         """Newest first. See query.py for the filters."""
         text, view = query.view_of(text)
-        words, tests = query.parse(text)
+        words, tests = query.parse(text, self.lookup)
         if view:
             return [n for n in self._viewed(view) if fold(words) in fold(n.name)
                     and (not tests or all(t(n, self.path_of(n)) for t in tests))][:limit]

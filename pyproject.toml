@@ -30,6 +30,7 @@ desktop = [
   "PyQt6-WebEngine>=6.7; sys_platform == 'linux'",
   "QtPy>=2.4; sys_platform == 'linux'",
   "av>=14",
+  "pypdf>=5",
 ]
 
 [project.scripts]

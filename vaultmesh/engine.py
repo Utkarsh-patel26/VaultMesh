@@ -29,6 +29,7 @@ from .drive import Drive
 from .guard import Frozen, Surge, looks_encrypted, sampled, secret_in, suspicious_rename
 from .harbor import Harbor
 from .history import History
+from .library import Library
 from .manifest import Manifest, Node, NotFound, WrongKind, content, ref, safe_name, split
 from .offline import Offline
 from .reader import StoredFile
@@ -47,6 +48,7 @@ RETRY_OFFLINE = 15
 WATCH_LOCK = 5
 RESEAL_EVERY = 900
 SORT_EVERY = 30
+READ_EVERY = 60
 FLIGHT_KEPT = 86400          # what arrived of an upload that broke off
 GRACE = 900                  # how long other computers have to say that they use a message too
 
@@ -90,6 +92,7 @@ class Engine:
         self.drive = Drive(self)
         self.offline_files = Offline(self, self.config.cache_root / "offline")
         self.history = History(self)
+        self.library = Library(self)
         self.shelf = media.Shelf(self.config.cache_root / "shelf", self._disk_key())
         self.backups = Backups(self)
         self.paused = False          # every upload waits
@@ -194,6 +197,9 @@ class Engine:
             "paused": self.paused, "recovery": bool((self._vault() or {}).get("recovery")),
             "offline_files": {"busy": self.offline_files.busy, "bytes": self.offline_files.held, "count": len(self.offline_files.pins())},
             "backups": {"rows": self.backups.rows(), "running": self.backups.running},
+            "searches": [{"id": i} | r for i, r in self.manifest.shared_prefix("find:").items()],
+            "playlists": [{"id": i, "name": r["name"], "count": len(r["ids"])} for i, r in self.manifest.shared_prefix("play:").items()],
+            "reading": self.library.left,
             "keep_rules": [{"id": i} | r for i, r in self.manifest.shared_prefix("keep:").items()],
             "sort_rules": [{"id": i} | r for i, r in self.manifest.shared_prefix("sort:").items()],
             "api_keys": [{k: v for k, v in key.items() if k != "hash"} for key in c["api_keys"]],
@@ -373,6 +379,7 @@ class Engine:
     async def _signed_in(self) -> None:
         self.user, self.qr = await self.carrier.me(), None
         if self.config["account"] not in (None, self.user["id"]):
+            self.library.clear()
             self.manifest.wipe()  # another account's files have no place here
             self.config.update(hold=None, master_key=None, seal_uploads=False)
         self.config.update(session=self.carrier.session, account=self.user["id"])
@@ -412,7 +419,7 @@ class Engine:
         now = time.monotonic()
         self._due = {"pull": now + PULL_EVERY, "tend": now + 10, "check": now + 300, "sweep": now + 60, "push": now + 2,
                      "scrub": now + 600, "lists": now + 120, "keep": now + 20, "lock": now + WATCH_LOCK,
-                     "reseal": now + 60, "sort": now + SORT_EVERY, "resume": now + 5}
+                     "reseal": now + 60, "sort": now + SORT_EVERY, "read": now + 20, "resume": now + 5}
         if self.offline:
             self._due["pull"] = now + RETRY_OFFLINE
         self.touched = time.monotonic()
@@ -441,6 +448,7 @@ class Engine:
         elif self.carrier:
             await self.carrier.close()
         self.carrier = None
+        self.library.clear()
         self.manifest.wipe()
         self.cache.clear()
         self.config.update(session=None, account=None, hold=None, master_key=None, seal_uploads=False, provider=None)
@@ -832,11 +840,12 @@ class Engine:
                 "scrub": (self.scrub, SCRUB_EVERY, "Could not check stored files"),
                 "reseal": (self.reseal, RESEAL_EVERY, "Could not seal files with the new key"),
                 "lists": (self.history.tend, LISTS_EVERY, "Could not save a copy of the file list"),
+                "read": (self.library.tend, READ_EVERY, "Could not read files for search"),
                 "sort": (self._sort, SORT_EVERY, "Could not sort files"),
                 "keep": (self.offline_files.tend, OFFLINE_EVERY, "Could not keep files on this computer"),
                 "resume": (self._resume_copy, 0, "Could not continue saving files"),
                 "lock": (self._watch_lock, WATCH_LOCK, "Could not lock the vault")}
-        apart = {"keep", "lock", "lists", "reseal"}  # may take long, or must not wait for something that does
+        apart = {"read", "keep", "lock", "lists", "reseal"}  # may take long, or must not wait for something that does
         while True:
             await asyncio.sleep(1)
             now = time.monotonic()
@@ -1338,7 +1347,7 @@ class Engine:
 
     async def configure(self, values: dict) -> None:
         checks = {
-            "folder_channels": bool, "auto_mount": bool, "import_auto": bool, "start_hidden": bool, "privacy": bool,
+            "folder_channels": bool, "read_files": bool, "auto_mount": bool, "import_auto": bool, "start_hidden": bool, "privacy": bool,
             "read_only": bool, "up_limit_kb": lambda v: min(1 << 20, max(0, int(v))),
             "down_limit_kb": lambda v: min(1 << 20, max(0, int(v))), "scrub_mb_day": lambda v: min(102400, max(0, int(v))),
             "label": lambda v: safe_name(str(v), "Personal Storage")[:32],
@@ -1371,6 +1380,11 @@ class Engine:
             self.cache = BlockCache(self.config.cache_root / "blocks", self.config["read_cache_mb"] << 20, self._disk_key())
             if self.cargo:
                 self.cargo.cache = self.cache
+            self.shelf = media.Shelf(self.config.cache_root / "shelf", self._disk_key())
+        if "read_files" in clean:
+            if not clean["read_files"]:
+                self.library.clear()
+            self._due["read"] = 0
         if "read_cache_mb" in clean:
             self.cache.limit = clean["read_cache_mb"] << 20
             self.cache.shrink()

@@ -7,12 +7,14 @@ import io
 import re
 import secrets
 import time
+from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 import segno
 from aiohttp import WSMsgType, web
 
-from . import access, documents, metrics, report, retention, sorter, tools
+from . import access, documents, metrics, query, report, retention, sorter, tools
 from .backup import usual_folders
 from .cargo import Locked
 from .carrier import Gone
@@ -85,6 +87,10 @@ class Server:
         app.router.add_get("/api/document", self.document)
         app.router.add_get("/api/member", self.member)
         app.router.add_get("/api/film", self.film)
+        app.router.add_get("/api/thumb", self.thumb)
+        app.router.add_get("/api/library", self.library)
+        app.router.add_get("/api/related", self.related)
+        app.router.add_get("/api/playlist", self.playlist)
         app.router.add_get("/api/file", self.file)
         app.router.add_get("/api/versions", self.versions)
         app.router.add_get("/api/health", self.health)
@@ -209,6 +215,36 @@ class Server:
         return web.Response(body=base64.b64decode(got["base64"]), content_type="application/octet-stream",
                             headers={"Content-Disposition": _disposition("attachment", name.rsplit("/", 1)[-1])})
 
+    def _full(self, n: Node) -> dict:
+        return self._row(n, self.m.path_of(n))
+
+    async def thumb(self, request):
+        n = self.m.by_id(request.query.get("id", ""))
+        if n is None or n.dead:
+            raise ValueError("That file is gone.")
+        return web.Response(body=await self.e.library.thumb(n), content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    async def library(self, request):
+        lib, facts = self.e.library, self.e.library.facts()
+        exts = set(query.KINDS["photos"].split())
+        pictures = [n for n in self.m.files() if split_ext(n.name)[1].lstrip(".").lower() in exts]
+
+        def taken(n):
+            got = facts.get(n.id, {}).get("date", "")
+            return got[:10].replace(":", "-") + got[10:] if got else datetime.fromtimestamp(n.mtime).isoformat(" ", "seconds")
+        shown = sorted(((taken(n), n) for n in pictures), key=lambda x: x[0], reverse=True)[:3000]
+        tags = Counter(t for tags in self.m.shared_prefix("tag:").values() for t in tags)
+        return web.json_response({"photos": [self._full(n) | {"taken": t} for t, n in shown], "tags": tags.most_common(200),
+                                  "alike": [[self._full(n) for n in g] for g in lib.alike()[:60]]})
+
+    async def related(self, request):
+        n = self.m.by_id(request.query.get("id", ""))
+        return web.json_response([self._full(o) | {"why": why} for o, why in self.e.library.related(n)] if n and not n.dead else [])
+
+    async def playlist(self, request):
+        ids = (self.m.shared(f"play:{request.query.get('id', '')}") or {}).get("ids", [])
+        return web.json_response({"rows": [self._full(n) for i in ids if (n := self.m.by_id(i)) and not n.dead]})
+
     async def film(self, request):
         return web.json_response(await self.e.film(self.m.need(request.query.get("path", ""))))
 
@@ -238,7 +274,7 @@ class Server:
 
     def _row(self, n: Node, path: str) -> dict:
         return {"id": n.id, "name": n.name, "path": path, "dir": n.is_dir, "size": n.size, "mtime": n.mtime,
-                "sealed": any("s" in p for p in n.parts), "parts": len(n.parts),
+                "tags": self.m.shared(f"tag:{n.id}") or [], "sealed": any("s" in p for p in n.parts), "parts": len(n.parts),
                 "borrowed": bool(n.parts) and not all(p.get("o") for p in n.parts),
                 "offline": self.e.offline_files.state(n, self.m)}
 
@@ -305,7 +341,8 @@ class Server:
         def row(n):
             return self._row(n, self.m.path_of(n))
         return web.json_response({"biggest": [row(n) for n in self.m.biggest(30)],
-                                  "duplicates": [[row(n) for n in g] for g in self.m.duplicates()[:100]]})
+                                  "duplicates": [[row(n) for n in g] for g in self.m.duplicates()[:100]],
+                                  "space": self.e.library.efficiency()})
 
     async def upload(self, request):
         """A whole file, or with `id`, `at` and `size` one piece of it. The last piece answers with the stored file."""
@@ -505,6 +542,26 @@ class Server:
         self.e._check_writable()
         self.m.share(f"sort:{id or secrets.token_hex(4)}", sorter.clean(folder, to, kind, pattern) if folder else None)
         self.e._due["sort"] = 0
+
+    async def act_tag(self, paths, add=(), remove=()):
+        self.e._check_writable()
+        self.e.library.tag([self.m.need(p) for p in paths], add, remove)
+
+    async def act_keep_search(self, id=None, name="", query=""):
+        self.e.library.keep_search(id, name, query)
+
+    async def act_playlist(self, id=None, name=None, paths=None, add=None):
+        """`paths` replaces the list, `add` puts files at its end, an empty `name` removes it."""
+        ids = None if paths is None else [self.m.need(p).id for p in paths]
+        if add is not None:
+            now = (self.m.shared(f"play:{id}") or {}).get("ids", [])
+            ids = now + [i for p in add if (i := self.m.need(p).id) not in now]
+        return {"id": self.e.library.playlist(id, name, ids)}
+
+    async def act_rename_many(self, paths, rule, really=False):
+        if really:
+            self.e._check_writable()
+        return {"names": self.e.library.rename(paths, dict(rule), bool(really))}
 
     async def act_priority(self, id, level):
         self.e.prioritise(id, level)

@@ -13,7 +13,7 @@ KINDS = {
     "archives": "zip rar 7z tar gz tgz bz2 xz zst iso img cab",
 }
 UNITS = {"": 1, "b": 1, "kb": 1 << 10, "mb": 1 << 20, "gb": 1 << 30, "tb": 1 << 40}
-_FILTER = re.compile(r"(?<!\S)(size[<>]|(?:kind|ext|after|before|sealed|in):)(\"[^\"]*\"|\S+)", re.I)
+_FILTER = re.compile(r"(?<!\S)(size[<>]|(?:kind|ext|after|before|sealed|in|tag|text|taken|camera):)(\"[^\"]*\"|\S+)", re.I)
 
 
 VIEWS = ("recent", "frequent", "forgotten")
@@ -29,8 +29,9 @@ def view_of(text: str) -> tuple[str, str | None]:
     return text[:m.start()] + text[m.end():], m[1].lower()
 
 
-def parse(text: str) -> tuple[str, list[Callable]]:
-    """Split a query into plain words and tests taking (node, path). Bad values raise ValueError."""
+def parse(text: str, lookup=None) -> tuple[str, list[Callable]]:
+    """Split a query into plain words and tests taking (node, path). Bad values raise ValueError. `lookup` knows tags and what
+    files contain (library.py)."""
     tests: list[Callable] = []
 
     def one(m: re.Match) -> str:
@@ -53,6 +54,18 @@ def parse(text: str) -> tuple[str, list[Callable]]:
                 raise ValueError(f"Kinds are {', '.join(KINDS)}.")
             exts = set(KINDS[value.lower()].split() if key == "kind:" else value.lower().replace(".", "").split(","))
             tests.append(lambda n, p: not n.is_dir and "." in n.name and n.name.rsplit(".", 1)[-1].lower() in exts)
+        elif key in ("tag:", "text:", "taken:", "camera:"):
+            if lookup is None:
+                raise ValueError(f"{key} is not available here.")
+            if key == "tag:":
+                ids = lookup.tagged(value)
+            elif key == "text:":
+                ids = lookup.with_text(value)
+            else:
+                name, want = ("date", value.replace("-", ":")) if key == "taken:" else ("camera", value.lower())
+                ids = {i for i, f in lookup.facts().items() if (got := str(f.get(name, "")).lower())
+                       and (got.startswith(want) if name == "date" else want in got)}
+            tests.append(lambda n, p: n.id in ids)
         elif key == "sealed:":
             want = value.lower() in ("yes", "true", "1")
             tests.append(lambda n, p: not n.is_dir and any("s" in x for x in n.parts) == want)

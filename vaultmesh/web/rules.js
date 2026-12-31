@@ -47,7 +47,8 @@ export function sortTile(S, region) {
     h("p.dim", "Drop files into one folder and let rules put them where they belong. An equal name gets a number; nothing is replaced."),
     S.sort_rules.length > 0 && h("div.chats", S.sort_rules.map((r) => h("div.chat", h("span.name", `${r.folder} to ${r.to}`, h("small", [r.kind || "Every kind", r.pattern && `named ${r.pattern}`].filter(Boolean).join(", "))),
       button("Edit", () => edit(r), "plain"), button("Remove", () => act("sort-rule", { id: r.id }), "plain")))),
-    h("div.row", button("Add a rule", () => edit(), S.sort_rules.length ? "" : "main")))));
+    h("div.row", button("Add a rule", () => edit(), S.sort_rules.length ? "" : "main"),
+      button("Screenshots by month", () => edit({ folder: "/Pictures", to: "/Pictures/Screenshots/{year}-{month}", pattern: "^(screen ?shot|screen ?recording|snip)" }))))));
 }
 
 export function rebuildTile(S, region) {
@@ -92,7 +93,7 @@ export function programsTile(S, region) {
 // ---------------------------------------------------------------- shortcuts
 
 const ACTIONS = [["palette", "Search and commands", "Ctrl+K"], ["palette2", "Search and commands, second", "/"], ["help", "Show shortcuts", "?"], ["go-files", "Files", "1"], ["go-trash", "Trash", "2"],
-  ["go-sources", "Channels", "3"], ["go-settings", "Settings", "4"], ["go-log", "Log", "5"], ["go-health", "Health", "6"], ["go-safety", "Safety", "7"], ["privacy", "Hide or show names", "P"],
+  ["go-sources", "Channels", "3"], ["go-settings", "Settings", "4"], ["go-log", "Log", "5"], ["go-health", "Health", "6"], ["go-safety", "Safety", "7"], ["go-library", "Library", "8"], ["privacy", "Hide or show names", "P"],
   ["upload", "Upload", "U"], ["folder", "New folder", "N"], ["rename", "Rename", "F2"], ["remove", "Move to trash", "Delete"], ["full", "Full view", "F"],
   ["sync", "Sync now", ""], ["pause", "Pause or resume uploads", ""], ["lock", "Lock the vault", ""], ["drive", "Open the drive", ""]];
 const FIXED = [["Up, Down or K, J", "Move"], ["Enter", "Open or download"], ["Backspace", "Up one folder"], ["Ctrl+X, C, V", "Cut, copy, paste"], ["Ctrl+A", "Select everything"], ["Esc", "Clear"]];
