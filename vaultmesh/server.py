@@ -1,0 +1,366 @@
+"""One localhost server: the interface at /, its API at /api, and WebDAV at /dav."""
+
+import asyncio
+import hmac
+import re
+import secrets
+import time
+from pathlib import Path
+
+import segno
+from aiohttp import WSMsgType, web
+
+from . import tools
+from .cargo import Locked
+from .carrier import Gone
+from .dav import Dav, send_file, status_of
+from .engine import Cancelled, Engine
+from .manifest import ManifestError, Node
+
+WEB = Path(__file__).parent / "web"
+# Shown inside the app. Anything else (HTML, SVG, ...) is only ever downloaded: it could carry scripts.
+INLINE = re.compile(r"^(image/(?!svg)|video/|audio/|text/plain|application/pdf)")
+CSP = ("default-src 'self'; img-src 'self' data: blob:; media-src 'self'; frame-src 'self'; "
+       "connect-src 'self' ws://127.0.0.1:*; object-src 'none'; base-uri 'none'; frame-ancestors 'self'")
+
+
+class Server:
+    def __init__(self, engine: Engine):
+        self.e, self.m = engine, engine.manifest
+        self.ticket = secrets.token_urlsafe(32)
+        self.on_show = lambda: None
+        self.on_quit = None
+        self.on_pick_folder = None
+        dav = Dav(engine)
+        app = web.Application(middlewares=[self._guard], client_max_size=1 << 20)
+        app.router.add_route("*", "/dav", self._bare_dav(dav))
+        app.router.add_route("*", "/dav/{path:.*}", dav.handle)
+        app.router.add_get("/", self.index)
+        app.router.add_get("/api/live", self.live)
+        app.router.add_get("/api/list", self.list)
+        app.router.add_get("/api/file", self.file)
+        app.router.add_put("/api/file", self.upload)
+        app.router.add_get("/api/chats", self.chats)
+        app.router.add_get("/api/qr.svg", self.qr)
+        app.router.add_post("/api/do/{action}", self.do)
+        app.router.add_static("/web", WEB)
+        self.app = app
+        self._runner: web.AppRunner | None = None
+
+    @staticmethod
+    def _bare_dav(dav):
+        async def handle(request):
+            request.match_info["path"] = ""
+            return await dav.handle(request)
+        return handle
+
+    async def start(self, port: int = 0) -> int:
+        self._runner = web.AppRunner(self.app, access_log=None, shutdown_timeout=2)
+        await self._runner.setup()
+        site = web.TCPSite(self._runner, "127.0.0.1", port)
+        await site.start()
+        self.port = site._server.sockets[0].getsockname()[1]
+        self.e.drive.port = self.port
+        return self.port
+
+    async def stop(self) -> None:
+        if self._runner:
+            await self._runner.cleanup()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/?ticket={self.ticket}"
+
+    # ------------------------------------------------------------ who may talk to us
+
+    @web.middleware
+    async def _guard(self, request: web.Request, handler):
+        """Only our own window: right Host (DNS rebinding), right Origin (other sites), right cookie."""
+        if request.host != f"127.0.0.1:{self.port}":
+            return web.Response(status=421)
+        if request.path == "/dav" or request.path.startswith("/dav/"):
+            return await handler(request)
+        if request.headers.get("Origin", f"http://{request.host}") != f"http://{request.host}":
+            return web.Response(status=403)
+        cookie = f"vaultmesh_{self.port}"
+        ok = hmac.compare_digest(request.cookies.get(cookie, "").encode(), self.ticket.encode())
+        if not ok:
+            if request.path == "/" and hmac.compare_digest(request.query.get("ticket", "").encode(), self.ticket.encode()):
+                res = web.Response(status=302, headers={"Location": "/"})
+                res.set_cookie(cookie, self.ticket, httponly=True, samesite="Strict")
+                return res
+            return web.Response(status=401, text="Open VaultMesh from its window or tray icon.")
+        try:
+            res = await handler(request)
+        except (ManifestError, Locked, Cancelled, Gone, ValueError, OSError) as e:
+            res = web.json_response({"error": clean(e)}, status=status_of(e))
+        except web.HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001 - Telegram errors arrive here too, with readable messages
+            self.e.fail(f"{request.path}", e)
+            res = web.json_response({"error": clean(e)}, status=500)
+        if not res.prepared:
+            res.headers.setdefault("X-Content-Type-Options", "nosniff")
+            res.headers.setdefault("Content-Security-Policy", CSP)
+            res.headers.setdefault("Cache-Control", "no-store")
+        return res
+
+    # ------------------------------------------------------------ reading
+
+    async def index(self, request):
+        return web.FileResponse(WEB / "index.html")
+
+    async def live(self, request):
+        ws = web.WebSocketResponse(heartbeat=30)
+        await ws.prepare(request)
+        changed = asyncio.Event()
+        changed.set()
+        self.e.listeners.add(changed.set)
+        wake = changed.set
+
+        async def push():
+            while True:
+                await changed.wait()
+                changed.clear()
+                await ws.send_json(self.e.state())
+                await asyncio.sleep(0.25)
+        task = asyncio.create_task(push())
+        try:
+            async for msg in ws:
+                if msg.type is WSMsgType.ERROR:
+                    break
+        finally:
+            task.cancel()
+            self.e.listeners.discard(wake)
+        return ws
+
+    def _row(self, n: Node, path: str) -> dict:
+        return {"id": n.id, "name": n.name, "path": path, "dir": n.is_dir, "size": n.size, "mtime": n.mtime,
+                "sealed": any("s" in p for p in n.parts), "parts": len(n.parts),
+                "borrowed": bool(n.parts) and not all(p.get("o") for p in n.parts)}
+
+    async def list(self, request):
+        if q := request.query.get("q"):
+            return web.json_response({"rows": [self._row(n, self.m.path_of(n)) for n in self.m.search(q)]})
+        if "trash" in request.query:
+            return web.json_response({"rows": [self._row(n, "") | {"dead": n.dead} for n in self.m.trash()]})
+        node = self.m.need(request.query.get("path", "/"))
+        path = self.m.path_of(node)
+        links = self.e.harbor.links()
+        rows = [self._row(n, f"{path.rstrip('/')}/{n.name}") | ({"channel": True} if n.id in links else {})
+                for n in self.m.children(node.id)]
+        return web.json_response({"path": path, "rows": rows})
+
+    async def file(self, request):
+        n = self.m.need(request.query.get("path", ""))
+        if n.is_dir:
+            raise ValueError("That is a folder.")
+        res_type = _type(n.name)
+        inline = "download" not in request.query and INLINE.match(res_type)
+        headers = {"Content-Type": res_type, "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+                   "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"
+                   if res_type != "application/pdf" else "default-src 'self'; object-src 'self'",
+                   "Content-Disposition": _disposition("inline" if inline else "attachment", n.name)}
+        return await send_file(request, self.e, n, headers)
+
+    async def upload(self, request):
+        path = request.query["path"]
+        if "keep" in request.query and self.m.find(path):
+            head, _, name = path.rpartition("/")
+            path = f"{head}/{self.m.free_name(self.m.need(head or '/').id, name)}"
+        stamp = request.query.get("mtime")
+        n = await self.e.receive(path, request.content.iter_any(), request.content_length, float(stamp) if stamp else None)
+        return web.json_response(self._row(n, self.m.path_of(n)))
+
+    async def chats(self, request):
+        self.e._need_ready()
+        on, links = self.e.harbor.sources(), {v["chat"] for v in self.e.harbor.links().values()}
+        return web.json_response([{"chat": c.chat, "title": c.title, "kind": c.kind, "mine": c.mine, "private": c.private,
+                                   "importing": c.chat in on, "folder": c.chat in links} for c in await self.e.carrier.chats()])
+
+    async def qr(self, request):
+        if not self.e.qr:
+            raise web.HTTPNotFound
+        svg = segno.make(self.e.qr["url"], error="m").svg_inline(scale=8, border=2, dark="#000", light="#fff")
+        return web.Response(text=svg, content_type="image/svg+xml")
+
+    # ------------------------------------------------------------ doing
+
+    async def do(self, request):
+        fn = getattr(self, "act_" + request.match_info["action"].replace("-", "_"), None)
+        if fn is None or request.content_type != "application/json":
+            raise web.HTTPNotFound
+        out = await fn(**(await request.json()))
+        return web.json_response(out if out is not None else {"ok": True})
+
+    # account
+    async def act_app_key(self, api_id, api_hash):
+        await self.e.set_app_key(api_id, api_hash)
+
+    async def act_qr(self):
+        await self.e.begin_qr()
+
+    async def act_phone(self, phone):
+        await self.e.begin_phone(phone)
+
+    async def act_code(self, code):
+        await self.e.enter_code(code)
+
+    async def act_password(self, password):
+        await self.e.enter_password(password)
+
+    async def act_cancel_login(self):
+        await self.e.cancel_login()
+
+    async def act_sign_out(self):
+        await self.e.sign_out()
+
+    # files
+    async def act_mkdir(self, path):
+        self.e._check_writable()
+        self.m.mkdir(path)
+
+    async def act_move(self, src, dst):
+        self.e._check_writable()
+        self.m.move(src, dst, overwrite=False)
+
+    async def act_copy(self, src, dst):
+        self.e._check_writable()
+        self.m.copy(src, dst, overwrite=False)
+
+    async def act_delete(self, paths):
+        self.e._check_writable()
+        for p in paths:
+            self.m.remove(p)
+
+    async def act_restore(self, id):
+        self.e._check_writable()
+        return {"path": self.m.path_of(self.m.restore(id))}
+
+    async def act_empty_trash(self, id=None):
+        self.e._check_writable()
+        await self.e.empty_trash(id)
+
+    async def act_cancel(self, id):
+        self.e.cancel(id)
+
+    # drive
+    async def act_mount(self):
+        await self.e.drive.mount()
+
+    async def act_unmount(self):
+        await self.e.drive.unmount()
+
+    async def act_open_drive(self):
+        self.e.drive.open_in_files()
+
+    async def act_get_rclone(self):
+        d = self.e.drive
+
+        def report(text):
+            d.busy = text
+            self.e.emit()
+        report("Looking up rclone")
+        try:
+            await tools.fetch_rclone(self.e.config.root, report)
+            self.e.log("rclone is installed.")
+        finally:
+            report("")
+
+    async def act_get_winfsp(self):
+        self.e.drive.busy = "Installing WinFsp"
+        self.e.emit()
+        try:
+            await tools.install_winfsp()
+            self.e.log("WinFsp is installed.")
+        finally:
+            self.e.drive.busy = ""
+            self.e.emit()
+
+    # sync, channels, imports
+    async def act_sync(self):
+        await self.e.exchange()
+        await self.e.harbor.tend_folders()
+
+    async def act_check(self):
+        return {"dropped": await self.e.harbor.notice_deletions()}
+
+    async def act_import_from(self, chats):
+        self.e._check_writable()
+        known = {c.chat: c for c in await self.e.carrier.chats()}
+        for chat in self.e.harbor.sources():
+            if chat not in chats:
+                self.m.share(f"import:{chat}", None)
+        for chat in chats:
+            if chat in known and chat not in self.e.harbor.sources():
+                self.m.share(f"import:{chat}", {"title": known[chat].title, "at": time.time()})
+
+    async def act_import_now(self):
+        self.e._check_writable()
+        self.e.start_import()
+
+    async def act_link(self, chat, title):
+        self.e._check_writable()
+        return {"path": self.m.path_of(self.e.harbor.link(chat, title))}
+
+    async def act_unlink(self, id):
+        self.e._check_writable()
+        self.e.harbor.unlink(id)
+
+    # vault and settings
+    async def act_vault_create(self, passphrase):
+        await self.e.vault_create(passphrase)
+
+    async def act_vault_unlock(self, passphrase):
+        await self.e.vault_unlock(passphrase)
+
+    async def act_vault_change(self, old, new):
+        await self.e.vault_change(old, new)
+
+    async def act_vault_seal(self, on):
+        self.e.vault_seal(bool(on))
+
+    async def act_settings(self, **values):
+        await self.e.configure(values)
+
+    async def act_autostart(self, on=None):
+        from . import desktop
+        if on is not None:
+            desktop.set_autostart(bool(on))
+        return {"on": desktop.autostart()}
+
+    async def act_pick_folder(self):
+        if not self.on_pick_folder:
+            raise ValueError("Type the folder path instead.")
+        return {"path": await asyncio.to_thread(self.on_pick_folder)}
+
+    async def act_clear_cache(self):
+        self.e.cache.clear()
+        self.e.emit()
+
+    async def act_show(self):
+        self.on_show()
+
+    async def act_quit(self):
+        if self.on_quit:
+            asyncio.get_running_loop().call_later(0.2, self.on_quit)
+
+
+def _type(name: str) -> str:
+    import mimetypes
+    kind = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    code = name.rsplit(".", 1)[-1].lower() in ("md", "log", "ini", "py", "js", "ts", "css", "json", "csv", "yml", "yaml",
+                                               "toml", "sh", "c", "h", "cpp", "java", "go", "rs", "sql", "srt")
+    return "text/plain; charset=utf-8" if kind == "text/plain" or code else kind
+
+
+def _disposition(kind: str, name: str) -> str:
+    from urllib.parse import quote
+    return f"{kind}; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def clean(e: BaseException) -> str:
+    """Telethon appends which request failed; people do not need that."""
+    if isinstance(e, KeyError | TypeError):
+        return "The request was incomplete."
+    return re.sub(r"\s*\(caused by .*\)$", "", str(e)) or type(e).__name__

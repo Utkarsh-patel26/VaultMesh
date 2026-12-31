@@ -1,0 +1,69 @@
+"""Where bytes live. A carrier stores opaque files as numbered messages in named chats.
+
+Chats are short strings: "hold" (VaultMesh's main channel), "c123" (channel), "g123" (group) and
+"me" (Saved Messages). Carriers never see plaintext of sealed files and know nothing about folders.
+"""
+
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
+from typing import Protocol
+
+MARK = "#stow"                     # ends the caption of every message VaultMesh sends
+HOLD_MARK = "#vaultmesh-hold"       # in the description of the main channel
+FOLDER_MARK = "#vaultmesh-folder"   # in the description of folder channels
+SNAPSHOT = "manifest.stow"
+
+
+class Gone(Exception):
+    """The message was deleted on Telegram."""
+
+
+class SignedOut(Exception):
+    """The session is no longer valid."""
+
+
+@dataclass(slots=True)
+class Media:
+    id: int
+    name: str
+    size: int
+    mime: str
+    date: float
+    caption: str
+
+
+@dataclass(slots=True)
+class Chat:
+    chat: str
+    title: str
+    kind: str       # saved | channel | group
+    mine: bool
+    private: bool
+
+
+class Carrier(Protocol):
+    async def put(self, chat: str, name: str, caption: str, size: int | None, chunks: AsyncIterator[bytes],
+                  progress: Callable[[int], None] | None = None) -> int: ...
+    async def block(self, chat: str, msg: int, index: int) -> bytes: ...
+    async def delete(self, chat: str, ids: list[int]) -> None: ...
+    async def forward(self, src: str, ids: list[int], dst: str) -> list[int | None]: ...
+    async def exists(self, chat: str, ids: list[int]) -> set[int]: ...
+    async def chats(self) -> list[Chat]: ...
+    async def create(self, title: str) -> str: ...
+    async def rename(self, chat: str, title: str) -> None: ...
+    def media(self, chat: str, after: int, only_files: bool = False) -> AsyncIterator[Media]: ...
+    async def snapshots(self, after: int) -> list[int]: ...
+    async def pin(self, msg: int) -> None: ...
+    async def close(self) -> None: ...
+
+
+async def reblock(chunks: AsyncIterator[bytes], size: int) -> AsyncIterator[tuple[bytes, bool]]:
+    """Regroup a byte stream into blocks of `size`, flagging the last one. An empty stream yields nothing."""
+    buf = bytearray()
+    async for c in chunks:
+        buf += c
+        while len(buf) > size:
+            yield bytes(buf[:size]), False
+            del buf[:size]
+    if buf:
+        yield bytes(buf), True

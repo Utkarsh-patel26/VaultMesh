@@ -1,0 +1,814 @@
+// The whole interface. State arrives over a WebSocket; actions go out as POST /api/do/<action>.
+
+// ---------------------------------------------------------------- small helpers
+
+const $ = (s) => document.querySelector(s);
+
+/** h("button.main", {onclick}, "Save") */
+function h(tag, props, ...kids) {
+  const [name, ...classes] = tag.split(".");
+  const el = document.createElement(name);
+  if (classes.length) el.className = classes.join(" ");
+  if (props && (typeof props !== "object" || props instanceof Node || Array.isArray(props))) { kids.unshift(props); props = null; }
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith("--")) el.style.setProperty(k, v);
+    else if (k === "class") el.className += " " + v;
+    else if (k in el && k !== "list") el[k] = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  el.append(...kids.flat(3).filter((x) => x !== null && x !== undefined && x !== false));
+  return el;
+}
+
+function size(n) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1024 && i < 4) { n /= 1024; i++; }
+  return `${i && n < 100 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
+}
+
+function when(t) {
+  const d = new Date(t * 1000), now = new Date();
+  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleDateString([], { day: "numeric", month: "short", ...(d.getFullYear() !== now.getFullYear() && { year: "numeric" }) });
+}
+
+const count = (n, one, many = one + "s") => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+const join = (dir, name) => (dir === "/" ? "" : dir) + "/" + name;
+const parent = (p) => p.slice(0, p.lastIndexOf("/")) || "/";
+const fileUrl = (p, extra = "") => `/api/file?path=${encodeURIComponent(p)}${extra}`;
+
+const KINDS = {
+  photos: "jpg jpeg png gif webp bmp heic heif tif tiff svg ico raw cr2 nef dng psd",
+  videos: "mp4 mkv avi mov wmv flv webm m4v 3gp ts mts mpg mpeg vob",
+  music: "mp3 wav flac aac ogg oga opus m4a wma aif aiff mid",
+  documents: "pdf doc docx xls xlsx ppt pptx txt rtf odt ods odp csv epub mobi md json xml html srt log",
+  programs: "exe msi msix apk aab dmg pkg deb rpm appimage bat cmd ps1 jar sh py js",
+  archives: "zip rar 7z tar gz tgz bz2 xz zst iso img cab",
+};
+const KIND = Object.fromEntries(Object.entries(KINDS).flatMap(([k, v]) => v.split(" ").map((e) => [e, k])));
+const ext = (name) => name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+const paint = (r) => `var(--${r.dir ? "folder" : KIND[ext(r.name)] || "other"})`;
+const chip = (r) => h(r.dir ? "i.chip.dir" : "i.chip", { "--paint": paint(r) });
+
+function toast(text, bad = false) {
+  const el = h("div.toast", { class: bad ? "bad" : "" }, text);
+  $("#toasts").append(el);
+  setTimeout(() => el.remove(), bad ? 8000 : 3500);
+}
+
+async function call(action, args = {}) {
+  const r = await fetch(`/api/do/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args) });
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(out.error || "That did not work.");
+  return out;
+}
+
+/** Run an action; report failure. Resolves to undefined when it failed. */
+async function act(action, args, done) {
+  try {
+    const out = await call(action, args);
+    if (done) toast(done);
+    return out;
+  } catch (e) { toast(e.message, true); }
+}
+
+/** A button that stays disabled while its work runs. */
+function button(label, work, cls = "", props = {}) {
+  return h("button" + (cls && "." + cls), { type: "button", ...props, onclick: async (e) => {
+    const b = e.currentTarget;
+    b.disabled = true;
+    try { await work(); } finally { b.disabled = false; }
+  } }, label);
+}
+
+/** Ask for text (fields) or a yes/no (no fields). Resolves to the values, or null. */
+function ask({ title, text, fields = [], ok = "OK", danger = false }) {
+  const d = $("#ask");
+  return new Promise((resolve) => {
+    const inputs = fields.map((f) => h("input", { type: "text", spellcheck: false, autocomplete: "off", ...f, label: undefined }));
+    const form = h("form.pad", { method: "dialog" }, h("h2", title), text && h("p.dim", text),
+      fields.map((f, i) => h("label.field", h("span", f.label), inputs[i])),
+      h("div.row", h("button" + (danger ? ".danger" : ".main"), { value: "ok" }, ok), h("button.plain", { value: "", type: "button", onclick: () => d.close("") }, "Cancel")));
+    d.replaceChildren(form);
+    d.returnValue = "";
+    d.onclose = () => resolve(d.returnValue === "ok" ? inputs.map((i) => i.value) : null);
+    d.showModal();
+    if (inputs[0]) {
+      inputs[0].focus();
+      const dot = inputs[0].value.lastIndexOf(".");
+      inputs[0].setSelectionRange?.(0, dot > 0 ? dot : inputs[0].value.length);
+    }
+  });
+}
+
+// ---------------------------------------------------------------- state
+
+let S = null;                       // latest state from the engine
+let space = "files";                // current workspace
+const F = { path: "/", rows: [], sel: new Set(), at: 0, query: "", clip: null, seen: null, preview: null };
+let trashRows = [], chats = null;
+const memo = new Map();
+
+const SPACES = [["files", "Files"], ["trash", "Trash"], ["sources", "Channels"], ["settings", "Settings"], ["log", "Log"]];
+
+/** Re-render a region only when what it shows changed, so typing and scrolling are left alone. */
+function region(id, deps, render) {
+  const key = JSON.stringify(deps);
+  const old = memo.get(id);
+  if (old && old.key === key && old.el.isConnected) return old.el;
+  const el = render();
+  if (old?.el.isConnected) {
+    const top = [...old.el.querySelectorAll(".scroll,.list,.moves,.log,.chats")].map((x) => x.scrollTop);
+    const typing = old.el.contains(document.activeElement);
+    old.el.replaceWith(el);
+    el.querySelectorAll(".scroll,.list,.moves,.log,.chats").forEach((x, i) => { x.scrollTop = top[i] || 0; });
+    if (typing) el.querySelector("[autofocus]")?.focus();
+  }
+  memo.set(id, { key, el });
+  return el;
+}
+
+let layout = "";
+function draw() {
+  if (!S) return;
+  document.body.dataset.theme = S.settings.theme;
+  drawBar();
+  const mode = S.status !== "ready" ? "login" : S.vault.locked ? "locked" : space;
+  const tiles = {
+    login: () => [loginTile()], locked: () => [lockedTile()],
+    files: () => [filesTile(), previewTile(), movesTile()], trash: () => [trashTile()],
+    sources: () => [folderTile(), importTile()],
+    settings: () => [driveTile(), copyTile(), vaultTile(), themeTile(), accountTile()], log: () => [logTile()],
+  }[mode]();
+  if (layout !== mode) {
+    layout = mode;
+    $("#deck").className = { login: "login", locked: "login", files: "files", trash: "one", log: "one" }[mode] || "board";
+    $("#deck").replaceChildren(...tiles);
+  }
+}
+
+function go(to) {
+  space = to;
+  if (to === "trash") loadTrash();
+  if (to === "sources") loadChats();
+  if (to === "settings") call("autostart").then((r) => { auto = r.on; draw(); }).catch(() => {});
+  draw();
+  $("#deck").focus();
+}
+
+let lastStats = "";
+function receive(state) {
+  S = state;
+  const stats = JSON.stringify([S.stats, S.sync.at, S.status]);
+  if (stats !== lastStats && S.status === "ready") {
+    lastStats = stats;
+    load();
+    if (space === "trash") loadTrash();
+  }
+  draw();
+}
+
+function connect() {
+  const ws = new WebSocket(`ws://${location.host}/api/live`);
+  ws.onmessage = (e) => receive(JSON.parse(e.data));
+  ws.onclose = () => setTimeout(connect, 1500);
+}
+
+// ---------------------------------------------------------------- status bar
+
+function drawBar() {
+  const ready = S.status === "ready";
+  const d = S.drive;
+  region("bar", [ready, space, d.mounted, d.busy, S.sync.pending, S.sync.error, S.offline, S.vault, S.stats.trashed > 0, S.demo], () => {
+    const el = h("header", { id: "bar" },
+      ready && h("nav", { "aria-label": "Workspaces" }, SPACES.map(([id, label], i) =>
+        h("button", { onclick: () => go(id), "aria-current": space === id && "page", title: `Press ${i + 1}` }, label))),
+      ready && h("button.find", { onclick: openPalette }, h("span", "Search files or run a command"), h("kbd", "Ctrl K")),
+      ready && h("button.seg", { onclick: driveClick, title: d.mounted ? "Open in File Explorer" : "Drive settings" },
+        d.busy || (d.mounted ? `Drive ${d.mounted}` : "Drive off")),
+      ready && S.vault.exists && h("span.seg.opt", S.vault.locked ? "Vault locked" : S.vault.seal ? "Sealing uploads" : "Not sealing"),
+      ready && h("button.seg.opt", { onclick: () => act("sync", {}, "Synced"), title: "Sync now", class: S.sync.error ? "bad" : "" },
+        S.offline ? "Offline" : S.sync.error ? "Sync problem" : S.sync.pending ? "Saving list" : "In sync"),
+      S.demo && h("span.seg.opt", "Demo"));
+    return el;
+  });
+}
+
+function driveClick() {
+  if (S.drive.mounted) act("open-drive");
+  else go("settings");
+}
+
+// ---------------------------------------------------------------- signing in
+
+let phoneMode = false, editKey = false;
+
+function loginTile() {
+  return region("login", [S.status, S.qr, S.has_key, S.offline, phoneMode, editKey], () => {
+    const page = (title, ...kids) => h("section.tile", h("div.pad", h("div.brand", h("img", { src: "/web/icon.png", alt: "" }), h("h1", title)), ...kids));
+    const form = (fields, label, work) => {
+      const inputs = fields.map((f, i) => h("input", { autocomplete: "off", spellcheck: false, autofocus: !i, ...f, label: undefined }));
+      const go = h("button.main", label);
+      return h("form.pad", { onsubmit: async (e) => {
+        e.preventDefault();
+        go.disabled = true;
+        await work(...inputs.map((i) => i.value));
+        go.disabled = false;
+      } }, fields.map((f, i) => h("label.field", h("span", f.label), inputs[i])), h("div.row", go));
+    };
+    if (!S.has_key || editKey) {
+      return page("Add your Telegram app key",
+        h("p.dim", "VaultMesh talks to Telegram with a key that belongs to you. Sign in at ",
+          h("a", { href: "https://my.telegram.org/apps", target: "_blank", rel: "noopener" }, "my.telegram.org"),
+          ", open API development tools, create an app, and copy its two values here. They are stored encrypted on this computer."),
+        form([{ label: "api_id", inputMode: "numeric" }, { label: "api_hash", type: "password" }], "Save key",
+          async (api_id, api_hash) => { if (await act("app-key", { api_id, api_hash })) { editKey = false; draw(); } }),
+        S.has_key && h("div.row", button("Back", () => { editKey = false; draw(); }, "plain")));
+    }
+    if (S.status === "connecting") {
+      return page("Signing in", h("p.dim", S.offline ? "No connection to Telegram yet. Trying again until there is one." : "Opening your files."),
+        h("div.row", button("Use another account", () => act("cancel-login"), "plain")));
+    }
+    if (S.status === "code") {
+      return page("Enter the code", h("p.dim", "Telegram sent a code to your other devices, or by SMS."),
+        form([{ label: "Code", inputMode: "numeric", autocomplete: "one-time-code" }], "Sign in", (code) => act("code", { code })),
+        h("div.row", button("Start over", () => act("cancel-login"), "plain")));
+    }
+    if (S.status === "password") {
+      return page("Enter your Telegram password", h("p.dim", "Your account has two-step verification."),
+        form([{ label: "Password", type: "password" }], "Sign in", (password) => act("password", { password })),
+        h("div.row", button("Start over", () => act("cancel-login"), "plain")));
+    }
+    const change = button("Change app key", () => { editKey = true; draw(); }, "plain");
+    if (phoneMode) {
+      return page("Sign in to Telegram",
+        form([{ label: "Phone number with country code", inputMode: "tel", placeholder: "+91 98765 43210" }], "Send code", (phone) => act("phone", { phone })),
+        h("div.row", button("Use a QR code", () => { phoneMode = false; draw(); }, "plain"), change));
+    }
+    return page("Sign in to Telegram",
+      S.qr ? h("div.qr", h("img", { src: `/api/qr.svg?at=${S.qr.expires}`, alt: "Sign-in QR code" }))
+        : h("div.row", button("Show QR code", () => act("qr"), "main")),
+      S.qr && h("ol.steps", h("li", "Open Telegram on your phone."), h("li", "Go to Settings, Devices, Link Desktop Device."), h("li", "Point the camera at this code.")),
+      h("div.row", button("Use a phone number", async () => { phoneMode = true; await act("cancel-login"); draw(); }, "plain"), change));
+  });
+}
+
+function lockedTile() {
+  return region("locked", [1], () => {
+    const pass = h("input", { type: "password", autocomplete: "off", autofocus: true });
+    return h("section.tile", h("form.pad", { onsubmit: async (e) => { e.preventDefault(); await act("vault-unlock", { passphrase: pass.value }, "Vault unlocked"); } },
+      h("h1", "Unlock your vault"),
+      h("p.dim", "The file list in this account is sealed. Enter the vault passphrase once and this computer will remember the key."),
+      h("label.field", h("span", "Vault passphrase"), pass),
+      h("div.row", h("button.main", "Unlock"), button("Sign out", signOut, "plain"))));
+  });
+}
+
+// ---------------------------------------------------------------- files
+
+async function load(path = F.path) {
+  const url = F.query ? `/api/list?q=${encodeURIComponent(F.query)}` : `/api/list?path=${encodeURIComponent(path)}`;
+  const r = await fetch(url);
+  if (r.status === 404 && path !== "/") return open("/");
+  if (!r.ok) return;
+  const data = await r.json(), moved = path !== F.path || F.seen === null;
+  const names = new Set(data.rows.map((x) => x.id));
+  F.fresh = moved || F.query ? new Set() : new Set([...names].filter((x) => !F.seen.has(x)));
+  Object.assign(F, { rows: data.rows, seen: names, path: data.path || path });
+  F.sel = new Set([...F.sel].filter((p) => F.rows.some((x) => x.path === p)));
+  F.at = Math.min(F.at, Math.max(0, F.rows.length - 1));
+  draw();
+}
+
+function open(path) {
+  Object.assign(F, { query: "", sel: new Set(), at: 0, seen: null, preview: null });
+  space = "files";
+  return load(path);
+}
+
+const chosen = () => F.rows.filter((r) => F.sel.has(r.path));
+
+function choose(i, e = {}) {
+  const r = F.rows[i];
+  if (!r) return;
+  if (e.shiftKey) {
+    const [a, b] = [Math.min(F.at, i), Math.max(F.at, i)];
+    F.sel = new Set(F.rows.slice(a, b + 1).map((x) => x.path));
+  } else {
+    if (e.ctrlKey || e.metaKey) F.sel.has(r.path) ? F.sel.delete(r.path) : F.sel.add(r.path);
+    else F.sel = new Set([r.path]);
+    F.at = i;
+  }
+  const only = chosen();
+  F.preview = only.length === 1 ? only[0] : null;
+  draw();
+  document.querySelector(".item.at")?.scrollIntoView({ block: "nearest" });
+}
+
+function activate(r) {
+  if (r.dir) open(r.path);
+  else if (F.query) { const p = r.path; open(parent(p)).then(() => choose(F.rows.findIndex((x) => x.path === p))); }
+  else download([r]);
+}
+
+function download(rows) {
+  for (const r of rows.filter((x) => !x.dir)) {
+    const a = h("a", { href: fileUrl(r.path, "&download"), download: r.name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+  }
+}
+
+async function newFolder() {
+  const got = await ask({ title: "New folder", fields: [{ label: "Name" }], ok: "Create" });
+  if (got?.[0].trim()) await act("mkdir", { path: join(F.path, got[0].trim()) });
+}
+
+async function rename(r = chosen()[0]) {
+  if (!r) return;
+  const got = await ask({ title: "Rename", fields: [{ label: "Name", value: r.name }], ok: "Rename" });
+  if (got?.[0].trim() && got[0] !== r.name) await act("move", { src: r.path, dst: join(parent(r.path), got[0].trim()) });
+}
+
+async function remove(rows = chosen()) {
+  if (!rows.length) return;
+  if (await act("delete", { paths: rows.map((r) => r.path) })) {
+    toast(`Moved ${rows.length === 1 ? rows[0].name : count(rows.length, "item")} to the trash`);
+    F.preview = null;
+  }
+}
+
+function clip(mode) {
+  if (!F.sel.size) return;
+  F.clip = { mode, items: chosen().map((r) => ({ path: r.path, name: r.name })) };
+  toast(`${count(F.clip.items.length, "item")} ready. Press Ctrl+V in another folder.`);
+  draw();
+}
+
+async function paste() {
+  if (!F.clip || F.query) return;
+  const { mode, items } = F.clip;
+  for (const it of items) {
+    let name = it.name;
+    if (mode === "copy" && parent(it.path) === F.path) name = name.replace(/(\.[^.]*)?$/, (e) => " copy" + e);
+    if (!await act(mode, { src: it.path, dst: join(F.path, name) })) break;
+  }
+  if (mode === "move") F.clip = null;
+  draw();
+}
+
+// uploads: two at a time, never overwriting
+const queue = [];
+let sending = 0;
+function upload(files, base = F.path) {
+  for (const { file, rel } of files) queue.push({ file, path: join(base, rel) });
+  while (sending < 2 && queue.length) next();
+}
+async function next() {
+  const job = queue.shift();
+  if (!job) return;
+  sending++;
+  try {
+    const r = await fetch(fileUrl(job.path, `&keep=1&mtime=${job.file.lastModified / 1000}`), { method: "PUT", body: job.file, headers: { "Content-Type": "application/octet-stream" } });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Upload failed");
+  } catch (e) { toast(`${job.file.name}: ${e.message}`, true); }
+  sending--;
+  next();
+}
+
+async function dropped(items) {
+  const out = [];
+  const walk = async (entry, prefix) => {
+    if (entry.isFile) out.push({ file: await new Promise((ok, no) => entry.file(ok, no)), rel: prefix + entry.name });
+    else {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((ok, no) => reader.readEntries(ok, no));
+        if (!batch.length) break;
+        for (const e of batch) await walk(e, `${prefix}${entry.name}/`);
+      }
+    }
+  };
+  const entries = [...items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+  for (const e of entries) await walk(e, "");
+  return out;
+}
+
+/** Drop target for files from the computer and for rows dragged inside the list. */
+function dropZone(el, path) {
+  const mark = (on) => el.classList.toggle("drop", on);
+  el.ondragover = (e) => { if (F.query && el.classList.contains("tile")) return; e.preventDefault(); e.stopPropagation(); mark(true); };
+  el.ondragleave = () => mark(false);
+  el.ondrop = async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    mark(false);
+    const inside = e.dataTransfer.getData("application/x-vaultmesh");
+    if (inside) {
+      for (const p of JSON.parse(inside)) {
+        if (p !== path && parent(p) !== path) await act("move", { src: p, dst: join(path, p.split("/").pop()) });
+      }
+    } else upload(await dropped(e.dataTransfer.items), path);
+  };
+}
+
+/** Squarified layout of [weight] into w x h. Returns [x, y, w, h] per entry. */
+function pack(weights, w, ht) {
+  const total = weights.reduce((a, b) => a + b, 0), out = [];
+  const areas = weights.map((v) => (v / total) * w * ht);
+  let x = 0, y = 0, i = 0;
+  while (i < areas.length) {
+    const side = Math.min(w, ht);
+    let sum = 0, best = Infinity, j = i;
+    for (; j < areas.length; j++) {
+      const s = sum + areas[j], worst = Math.max((side * side * areas[i]) / (s * s), (s * s) / (side * side * areas[j]));
+      if (worst > best) break;
+      best = worst;
+      sum = s;
+    }
+    const thick = sum / side;
+    let at = 0;
+    for (; i < j; i++) {
+      const len = areas[i] / thick;
+      out.push(w >= ht ? [x, y + at, thick, len] : [x + at, y, len, thick]);
+      at += len;
+    }
+    if (w >= ht) { x += thick; w -= thick; } else { y += thick; ht -= thick; }
+  }
+  return out;
+}
+
+function plan() {
+  const el = h("div.plan", { role: "group", "aria-label": "Folder contents by size" });
+  // Square root keeps small files visible next to a film; folders get a steady middling size.
+  const rows = F.rows.map((r, i) => ({ r, i, w: r.dir ? 0 : Math.sqrt(r.size + 1) }));
+  const mean = rows.reduce((a, x) => a + x.w, 0) / Math.max(1, rows.filter((x) => x.w).length) || 1;
+  rows.forEach((x) => { x.w = Math.max(x.w || mean, mean / 6); });
+  rows.sort((a, b) => b.w - a.w);
+  const shown = rows.slice(0, 60);
+  if (!shown.length) {
+    el.append(h("div.none", F.query ? [h("h2", "Nothing matches"), h("p.dim", `No file or folder name contains "${F.query}".`)]
+      : [h("h2", "This folder is empty"), h("p.dim", "Drop files here, or press U to choose some.")]));
+    return el;
+  }
+  const lay = () => {
+    const spots = pack(shown.map((x) => x.w), el.clientWidth, el.clientHeight);
+    el.replaceChildren(...shown.map(({ r, i }, k) => {
+      const [x, y, w, ht] = spots[k];
+      const b = h("button.box", { "--paint": paint(r), title: `${r.name}${r.dir ? "" : `, ${size(r.size)}`}`, tabIndex: -1,
+        class: (F.sel.has(r.path) ? "on " : "") + (F.fresh?.has(r.id) ? "new" : ""),
+        onclick: (e) => choose(i, e), ondblclick: () => activate(r) }, w > 46 && ht > 26 && h("span", r.name));
+      Object.assign(b.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${ht}px` });
+      return b;
+    }));
+    F.fresh = null;
+  };
+  let width = 0;
+  new ResizeObserver(() => { if (el.clientWidth !== width) { width = el.clientWidth; lay(); } }).observe(el);
+  return el;
+}
+
+function filesTile() {
+  return region("files", [F.path, F.query, F.rows, [...F.sel], F.at, F.clip], () => {
+    const picked = chosen(), one = picked.length === 1;
+    const segs = F.path.split("/").filter(Boolean);
+    const crumbs = F.query ? [h("button.plain", { onclick: () => open(F.path) }, "All files"), h("i", "/"), h("button.plain", `Results for "${F.query}"`)]
+      : [h("button.plain", { onclick: () => open("/") }, S.settings.label),
+        segs.map((s, i) => [h("i", "/"), h("button.plain", { onclick: () => open("/" + segs.slice(0, i + 1).join("/")) }, s)])];
+    const tools = picked.length ? [h("span.dim", one ? "" : count(picked.length, "item")),
+      picked.some((r) => !r.dir) && button("Download", () => download(picked)), one && button("Rename", () => rename()),
+      button("Delete", () => remove(), "danger")]
+      : [F.clip && !F.query && button("Paste", paste), !F.query && button("New folder", newFolder), !F.query && button("Upload", () => $("#pick").click(), "main")];
+    const tile = h("section.tile", { "aria-label": "Files" },
+      h("div.top", h("div.crumbs", crumbs), h("div.row", tools)), plan(),
+      h("div.list", { onclick: (e) => { if (e.target.classList.contains("list")) { F.sel.clear(); F.preview = null; draw(); } } },
+        F.rows.map((r, i) => {
+          const el = h("div.item", { draggable: true, class: [F.sel.has(r.path) && "on", i === F.at && "at",
+            F.clip?.mode === "move" && F.clip.items.some((x) => x.path === r.path) && "cut"].filter(Boolean).join(" "),
+            onclick: (e) => choose(i, e), ondblclick: () => activate(r),
+            ondragstart: (e) => {
+              if (!F.sel.has(r.path)) F.sel = new Set([r.path]);
+              e.dataTransfer.setData("application/x-vaultmesh", JSON.stringify([...F.sel]));
+            } },
+            chip(r), h("span.name", r.name, F.query && h("small", parent(r.path))),
+            h("span.tag", [r.channel && "channel", r.sealed && "sealed", r.borrowed && "from a chat"].filter(Boolean).join(", ")),
+            h("span", r.dir ? "" : size(r.size)), h("span", when(r.mtime)));
+          if (r.dir) dropZone(el, r.path);
+          return el;
+        })));
+    dropZone(tile, F.path);
+    return tile;
+  });
+}
+
+const TEXT = new Set("txt md log json csv ini py js ts css xml yml yaml toml sh bat ps1 c h cpp java go rs sql srt html".split(" "));
+
+function previewTile() {
+  const r = F.preview;
+  return region("preview", [r && [r.path, r.size, r.mtime], !r && [S.stats, S.user?.name]], () => {
+    if (!r) {
+      return h("section.tile", { "aria-label": "Overview" }, h("div.pad", h("h2", "Aboard"),
+        h("p", `${count(S.stats.files, "file")} in ${count(S.stats.folders, "folder")}, ${size(S.stats.bytes)} in total.`),
+        h("p.dim", "Select a file to look at it here. Press ? for every shortcut.")));
+    }
+    let view = null;
+    if (!r.dir) {
+      const kind = KIND[ext(r.name)], url = fileUrl(r.path);
+      if (kind === "photos" && ext(r.name) !== "svg") view = h("img", { src: url, alt: r.name });
+      else if (kind === "videos") view = h("video", { src: url, controls: true, preload: "metadata" });
+      else if (kind === "music") view = h("audio", { src: url, controls: true, preload: "metadata" });
+      else if (ext(r.name) === "pdf") view = h("iframe", { src: url, title: r.name });
+      else if (TEXT.has(ext(r.name)) && r.size) {
+        view = h("pre", "");
+        fetch(url, { headers: { Range: "bytes=0-65535" } }).then((x) => x.ok ? x.text() : Promise.reject()).then((t) => { view.textContent = t; }, () => { view.textContent = "This file could not be read."; });
+      } else view = h("p.dim", "No preview for this kind of file.");
+      if (view.src) view.onerror = () => view.replaceWith(h("p.dim", "This file cannot be shown here."));
+    }
+    return h("section.tile", { "aria-label": "Preview" },
+      h("div.top", h("h2.crumbs", r.name)), view && h("div.view", view),
+      h("div.facts", h("span.dim", r.dir ? "Folder" : `${size(r.size)}${r.parts > 1 ? ` in ${r.parts} parts` : ""}`),
+        h("span.dim", `Changed ${new Date(r.mtime * 1000).toLocaleString()}`),
+        r.sealed && h("span.dim", "Sealed. Telegram only sees scrambled bytes."),
+        r.borrowed && h("span.dim", "Points at a message in one of your chats. Deleting it here leaves the message alone."),
+        h("div.row", button(r.dir ? "Open" : "Download", () => activate(r)))));
+  });
+}
+
+const speed = new Map();
+function movesTile() {
+  const T = S.transfers;
+  return region("moves", T, () => h("section.tile", { "aria-label": "Transfers" }, h("div.pad",
+    h("h2", "Transfers"),
+    !T.length && h("p.dim", "Nothing is moving."),
+    T.length > 0 && h("div.moves", T.map((t) => {
+      const failed = t.state === "failed", part = t.total ? Math.min(100, (t.done / t.total) * 100) : 0;
+      const secs = Date.now() / 1000 - t.started;
+      if (!speed.has(t.id) || secs > 2) speed.set(t.id, t.done / Math.max(secs, 1));
+      const note = failed ? t.error : t.state === "queued" ? "Waiting to upload. Keep the original until it is gone from this list."
+        : `${size(t.done)}${t.total ? ` of ${size(t.total)}` : ""}, ${size(speed.get(t.id))}/s`;
+      return h("div.move", h("b", { title: t.path }, (t.kind === "up" ? "Up  " : "Down  ") + t.path.split("/").pop()),
+        t.kind === "up" && t.state !== "queued" ? button(failed ? "Dismiss" : "Cancel", () => act("cancel", { id: t.id }), "plain") : h("span"),
+        !failed && h("div.track", h("i", { "--at": part + "%" })), h("small", { class: failed ? "bad" : "" }, note));
+    })))));
+}
+
+// ---------------------------------------------------------------- trash
+
+async function loadTrash() {
+  const r = await fetch("/api/list?trash");
+  if (r.ok) trashRows = (await r.json()).rows;
+  draw();
+}
+
+function trashTile() {
+  return region("trash", [trashRows, S.settings.trash_days], () => h("section.tile", { "aria-label": "Trash" },
+    h("div.top", h("h1.crumbs", "Trash"), trashRows.length > 0 && button("Empty trash", async () => {
+      if (await ask({ title: "Empty the trash?", text: "Files and older versions here are deleted from Telegram for good.", ok: "Delete for good", danger: true })) await act("empty-trash", {}, "Trash emptied");
+      await loadTrash();
+    }, "danger")),
+    h("div.pad", h("p.dim", trashRows.length ? `Deleted files and replaced versions stay for ${count(S.settings.trash_days, "day")}, then leave Telegram too.`
+      : `Nothing here. Deleted files and replaced versions wait ${count(S.settings.trash_days, "day")} before they leave Telegram.`)),
+    h("div.list", trashRows.map((r) => h("div.item", chip(r), h("span.name", r.name),
+      h("span.row", button("Restore", async () => { const o = await act("restore", { id: r.id }); if (o) toast(`Restored to ${o.path}`); await loadTrash(); }, "plain"),
+        button("Delete", async () => {
+          if (await ask({ title: `Delete ${r.name} for good?`, text: "This cannot be undone.", ok: "Delete for good", danger: true })) await act("empty-trash", { id: r.id });
+          await loadTrash();
+        }, "plain")),
+      h("span", r.dir ? "" : size(r.size)), h("span", when(r.dead)))))));
+}
+
+// ---------------------------------------------------------------- channels and imports
+
+async function loadChats() {
+  try {
+    const r = await fetch("/api/chats");
+    chats = r.ok ? await r.json() : [];
+    if (!r.ok) toast("Could not load your chats.", true);
+  } catch { chats = []; }
+  memo.delete("sources");
+  draw();
+}
+
+function check(label, note, on, change) {
+  return h("label.check", h("input", { type: "checkbox", checked: on, onchange: (e) => change(e.target.checked) }), h("span", label, note && h("small", note)));
+}
+const set = (values, done) => act("settings", values, done);
+
+function folderTile() {
+  const free = (chats || []).filter((c) => c.kind === "channel" && c.mine && c.private && !c.folder);
+  return region("folders", [S.settings.folder_channels, chats, F.rows.filter((r) => r.channel).map((r) => r.name)], () => h("section.tile", h("div.pad",
+    h("h1", "Folders as channels"),
+    check("Give every top folder its own private channel", "Files then show up in a channel with the folder's name, so you can browse them on your phone. Off, everything goes to one channel.",
+      S.settings.folder_channels, (on) => set({ folder_channels: on })),
+    h("h2", "Turn a channel into a folder"),
+    h("p.dim", "Anything you send to the channel appears in the folder within two minutes. VaultMesh never deletes messages it did not send."),
+    !chats ? h("p.dim", "Loading your channels.") : !free.length ? h("p.dim", "No other private channels of yours. Create one in Telegram and it will be listed here.")
+      : h("div.chats", free.map((c) => h("div.chat", h("span.name", c.title), button("Make a folder", async () => {
+        const o = await act("link", { chat: c.chat, title: c.title });
+        if (o) { toast(`${o.path} now follows ${c.title}`); await loadChats(); }
+      })))))));
+}
+
+let chatFilter = "";
+function importTile() {
+  const I = S.imports, s = S.settings;
+  return region("sources", [I.running, I.at, I.count, s.import_auto, s.import_mode, s.import_minutes, s.import_time, chats === null], () => {
+    const picks = new Set((chats || []).filter((c) => c.importing).map((c) => c.chat));
+    const list = h("div.chats");
+    const fill = () => list.replaceChildren(...(chats || []).filter((c) => !c.folder && c.title.toLowerCase().includes(chatFilter)).map((c) =>
+      h("label.chat", h("input", { type: "checkbox", checked: picks.has(c.chat), onchange: (e) => (e.target.checked ? picks.add(c.chat) : picks.delete(c.chat)) }),
+        h("span.name", c.title), h("span.tag", c.kind === "saved" ? "" : c.mine ? `your ${c.kind}` : c.kind))));
+    fill();
+    return h("section.tile", h("div.pad", h("h1", "Import from chats"),
+      h("p.dim", "Lists files you already have on Telegram under the Telegram folder, sorted by kind. Nothing is copied, so it takes no space, and the messages stay as they are."),
+      h("p", I.running ? `Importing ${I.running.title || ""}: ${count(I.running.count, "new file")}.` : I.at ? `Last import ${when(I.at)}, from ${count(I.count, "chat")}.` : "Pick chats, then import."),
+      chats && chats.length > 12 && h("input", { placeholder: "Filter chats", value: chatFilter, oninput: (e) => { chatFilter = e.target.value.toLowerCase(); fill(); } }),
+      chats ? list : h("p.dim", "Loading your chats."),
+      h("div.row", button("Save and import", async () => { if (await act("import-from", { chats: [...picks] })) await act("import-now"); }, "main", { disabled: !!I.running || !chats })),
+      check("Import new files automatically", null, s.import_auto, (on) => set({ import_auto: on })),
+      s.import_auto && h("div.row",
+        h("label.field", h("span", "When"), select([["interval", "Regularly"], ["daily", "Once a day"]], s.import_mode, (v) => set({ import_mode: v }))),
+        s.import_mode === "daily" ? h("label.field", h("span", "Time"), h("input", { type: "time", value: s.import_time, onchange: (e) => e.target.value && set({ import_time: e.target.value }) }))
+          : h("label.field", h("span", "Every"), select([[5, "5 minutes"], [15, "15 minutes"], [30, "30 minutes"], [60, "1 hour"], [360, "6 hours"], [1440, "24 hours"]], s.import_minutes, (v) => set({ import_minutes: +v }))))));
+  });
+}
+
+function select(options, value, change) {
+  return h("select", { onchange: (e) => change(e.target.value) }, options.map(([v, l]) => h("option", { value: v, selected: String(v) === String(value) }, l)));
+}
+
+// ---------------------------------------------------------------- settings
+
+let auto = false;
+
+function driveTile() {
+  const d = S.drive, s = S.settings;
+  return region("drive", [d, s.letter, s.label, s.auto_mount, s.start_hidden, auto], () => {
+    const label = h("input", { value: s.label, maxLength: 32, onchange: (e) => set({ label: e.target.value }) });
+    return h("section.tile", h("div.pad", h("h1", d.mounted ? `Mounted at ${d.mounted}` : "Drive"),
+      h("p.dim", "Shows your files in File Explorer, so any program can use them."),
+      d.busy && h("p", d.busy + "."),
+      !d.rclone && h("div.row.spread", h("span", "rclone is needed to mount the drive."), button("Download rclone", () => act("get-rclone", {}, "rclone is ready"), "main", { disabled: !!d.busy })),
+      !d.winfsp && h("div.row.spread", h("span", "WinFsp is needed too. Windows will ask for permission."), button("Install WinFsp", () => act("get-winfsp", {}, "WinFsp is ready"), "main", { disabled: !!d.busy })),
+      d.rclone && d.winfsp && h("div.row", d.mounted ? [button("Open in File Explorer", () => act("open-drive"), "main"), button("Unmount", () => act("unmount"))]
+        : button("Mount drive", () => act("mount"), "main", { disabled: !!d.busy })),
+      h("div.row", d.windows && h("label.field", h("span", "Letter"), select(d.letters.map((x) => [x, x + ":"]), s.letter, (v) => set({ letter: v }))),
+        h("label.field", h("span", "Name"), label)),
+      check("Mount when VaultMesh starts", null, s.auto_mount, (on) => set({ auto_mount: on })),
+      d.windows && check("Start with Windows", "Opens quietly in the tray.", auto, async (on) => { const r = await act("autostart", { on }); if (r) auto = r.on; draw(); })));
+  });
+}
+
+function copyTile() {
+  const s = S.settings;
+  const radio = (value, label, note) => h("label.check", h("input", { type: "radio", name: "mode", checked: s.write_mode === value, onchange: () => set({ write_mode: value }) }), h("span", label, h("small", note)));
+  return region("copy", [s.write_mode, s.write_cache_gb, s.read_cache_mb, s.cache_dir, s.trash_days, S.cache_bytes >> 20], () => h("section.tile", h("div.pad", h("h1", "Copying and cache"),
+    radio("direct", "Send straight to Telegram", "The copy window shows the real upload speed, and almost nothing touches your disk."),
+    radio("cache", "Copy to disk first, upload in the background", "Copies finish fast and programs can edit files in place. Keep originals until Transfers is empty."),
+    h("div.row", s.write_mode === "cache" && h("label.field", h("span", "Upload cache, GB"), h("input", { type: "number", min: 1, max: 500, value: s.write_cache_gb, onchange: (e) => set({ write_cache_gb: +e.target.value }) })),
+      h("label.field", h("span", "Preview cache"), select([[0, "Off"], [256, "256 MB"], [1024, "1 GB"], [5120, "5 GB"], [10240, "10 GB"]], s.read_cache_mb, (v) => set({ read_cache_mb: +v }))),
+      h("label.field", h("span", "Keep trash for, days"), h("input", { type: "number", min: 0, max: 365, value: s.trash_days, onchange: (e) => set({ trash_days: +e.target.value }) }))),
+    h("p.dim", `The preview cache holds ${size(S.cache_bytes)} in ${s.cache_dir}`),
+    h("div.row", button("Move cache", async () => {
+      const got = await act("pick-folder").then((o) => o?.path);
+      const p = got || (await ask({ title: "Cache folder", fields: [{ label: "Full path", value: s.cache_dir }], ok: "Move" }))?.[0];
+      if (p) await set({ cache_dir: p }, "Cache moved");
+    }), button("Clear preview cache", () => act("clear-cache", {}, "Cache cleared"))))));
+}
+
+function vaultTile() {
+  const v = S.vault;
+  return region("vault", v, () => h("section.tile", h("div.pad", h("h1", "Vault"),
+    h("p.dim", "Seals files on this computer before they leave it. Telegram then stores scrambled bytes under random names, and any tampering is detected. Sealed files only open in VaultMesh."),
+    !v.exists ? h("div.row", button("Create vault", async () => {
+      const got = await ask({ title: "Create a vault", text: "Write this passphrase down. If you lose it, nobody can open your sealed files.", ok: "Create vault",
+        fields: [{ label: "Passphrase, at least 8 characters", type: "password", autocomplete: "new-password" }, { label: "Repeat it", type: "password", autocomplete: "new-password" }] });
+      if (!got) return;
+      if (got[0] !== got[1]) return toast("The two passphrases are different.", true);
+      await act("vault-create", { passphrase: got[0] }, "Vault created");
+    }, "main")) : [
+      check("Seal new uploads", "Files already on Telegram stay as they are.", v.seal, (on) => act("vault-seal", { on })),
+      h("div.row", button("Change passphrase", async () => {
+        const got = await ask({ title: "Change the passphrase", ok: "Change it", fields: [{ label: "Current passphrase", type: "password" },
+          { label: "New passphrase", type: "password", autocomplete: "new-password" }, { label: "Repeat it", type: "password", autocomplete: "new-password" }] });
+        if (!got) return;
+        if (got[1] !== got[2]) return toast("The two new passphrases are different.", true);
+        await act("vault-change", { old: got[0], new: got[1] }, "Passphrase changed");
+      }))])));
+}
+
+const THEMES = { harbor: "Harbor", fog: "Fog", rust: "Rust", kelp: "Kelp", aurora: "Aurora" };
+function themeTile() {
+  return region("theme", S.settings.theme, () => h("section.tile", h("div.pad", h("h1", "Colours"),
+    h("div.themes", Object.entries(THEMES).map(([id, name]) => h("button", { "data-theme": id, "aria-pressed": S.settings.theme === id, onclick: () => set({ theme: id }) },
+      h("span.swatch", ["photos", "videos", "documents", "programs", "signal"].map((c) => {
+        const i = h("i");
+        i.style.background = `var(--${c})`;
+        return i;
+      })), name))))));
+}
+
+async function signOut() {
+  if (await ask({ title: "Sign out?", text: "Your files stay on Telegram. Sign in again to get them back.", ok: "Sign out", danger: true })) await act("sign-out");
+}
+
+function accountTile() {
+  return region("account", [S.user, S.sync.at && when(S.sync.at), S.sync.error, S.settings.data_dir], () => h("section.tile", h("div.pad", h("h1", "Account"),
+    h("p", S.user ? `${S.user.name}${S.user.username ? ` (@${S.user.username})` : ""}` : ""),
+    h("p", { class: S.sync.error ? "bad" : "dim" }, S.sync.error || `File list last synced ${S.sync.at ? when(S.sync.at) : "never"}. Other computers signed in to this account see the same files.`),
+    h("p.dim", `Settings, file list and log are in ${S.settings.data_dir}`),
+    h("div.row", button("Sync now", () => act("sync", {}, "Synced")), button("Check for missing files", async () => {
+      const o = await act("check");
+      if (o) toast(o.dropped.length ? `${count(o.dropped.length, "file")} had been deleted on Telegram` : "Every file is in place");
+    }), button("Sign out", signOut, "danger"), button("Quit VaultMesh", () => act("quit"))))));
+}
+
+function logTile() {
+  return region("log", S.log, () => h("section.tile", { "aria-label": "Log" }, h("div.top", h("h1.crumbs", "Log")),
+    h("div.log", S.log.length ? S.log.toReversed().map((l) => h("div", h("span.dim", new Date(l.at * 1000).toLocaleTimeString([], { hour12: false })), h("span", { class: l.error ? "bad" : "" }, l.text))) : h("p.dim", "Nothing has happened yet."))));
+}
+
+// ---------------------------------------------------------------- command palette and keys
+
+function commands() {
+  return [
+    ...SPACES.map(([id, label], i) => [`Go to ${label}`, () => go(id), String(i + 1)]),
+    ["Upload files", () => $("#pick").click(), "U"], ["New folder", newFolder, "N"], ["Sync now", () => act("sync", {}, "Synced")],
+    S.drive.mounted ? ["Open the drive", () => act("open-drive")] : ["Mount the drive", () => act("mount")],
+    S.drive.mounted && ["Unmount the drive", () => act("unmount")], ["Import from chats now", () => act("import-now")],
+    ...Object.entries(THEMES).map(([id, name]) => [`Use ${name} colours`, () => set({ theme: id })]),
+    ["Keyboard shortcuts", help, "?"], ["Quit VaultMesh", () => act("quit")],
+  ].filter(Boolean);
+}
+
+function openPalette() {
+  if (S?.status !== "ready" || S.vault.locked) return;
+  const d = $("#palette"), input = h("input", { placeholder: "Search files or run a command", "aria-label": "Search files or run a command", spellcheck: false }), list = h("ul", { role: "listbox" });
+  let items = [], at = 0, turn = 0;
+  const run = (i) => { d.close(); items[i]?.[1](); };
+  const show = () => {
+    list.replaceChildren(...items.map(([label, , key], i) => h("li", { role: "option", "aria-selected": String(i === at), onclick: () => run(i) }, h("span", label), key && h("span.dim", key))));
+    list.children[at]?.scrollIntoView({ block: "nearest" });
+  };
+  const update = async () => {
+    const q = input.value.trim(), mine = ++turn;
+    items = commands().filter(([l]) => l.toLowerCase().includes(q.toLowerCase()));
+    at = 0;
+    show();
+    if (!q) return;
+    const r = await fetch(`/api/list?q=${encodeURIComponent(q)}`);
+    if (mine !== turn || !r.ok) return;
+    const { rows } = await r.json();
+    items = [...items, ...rows.slice(0, 12).map((x) => [x.name, () => (x.dir ? open(x.path) : open(parent(x.path)).then(() => choose(F.rows.findIndex((y) => y.path === x.path)))), parent(x.path)]),
+      rows.length && [`Show all results for "${q}"`, () => { space = "files"; Object.assign(F, { query: q, sel: new Set(), at: 0, preview: null }); load(); }]].filter(Boolean);
+    show();
+  };
+  input.oninput = update;
+  input.onkeydown = (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); at = (at + (e.key === "ArrowDown" ? 1 : -1) + items.length) % (items.length || 1); show(); }
+    if (e.key === "Enter") { e.preventDefault(); run(at); }
+  };
+  d.replaceChildren(input, list);
+  d.showModal();
+  update();
+}
+
+function help() {
+  const keys = [["1 to 5", "Switch workspace"], ["Ctrl K or /", "Search and commands"], ["Up, Down or K, J", "Move"], ["Enter", "Open or download"], ["Backspace", "Up one folder"],
+    ["U", "Upload"], ["N", "New folder"], ["F2", "Rename"], ["Delete", "Move to trash"], ["Ctrl X, C, V", "Cut, copy, paste"], ["Ctrl A", "Select everything"], ["Esc", "Clear"]];
+  const d = $("#ask");
+  d.replaceChildren(h("div.pad", h("h2", "Keyboard shortcuts"), keys.map(([k, t]) => h("div.row.spread", h("span", t), h("kbd", k))), h("div.row", button("Close", () => d.close(), "main"))));
+  d.onclose = null;
+  d.showModal();
+}
+
+document.addEventListener("keydown", (e) => {
+  if (!S || document.querySelector("dialog[open]")) return;
+  const ctrl = e.ctrlKey || e.metaKey, k = e.key;
+  if (ctrl && k.toLowerCase() === "k") { e.preventDefault(); return openPalette(); }
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName) || S.status !== "ready" || S.vault.locked || e.altKey) return;
+  const onButton = document.activeElement?.tagName === "BUTTON";
+  const hit = (fn) => { e.preventDefault(); fn(); };
+  if (!ctrl && k >= "1" && k <= String(SPACES.length)) return hit(() => go(SPACES[k - 1][0]));
+  if (k === "/") return hit(openPalette);
+  if (k === "?") return hit(help);
+  if (space !== "files") return;
+  if (ctrl) {
+    const fn = { a: () => { F.sel = new Set(F.rows.map((r) => r.path)); F.preview = null; draw(); }, x: () => clip("move"), c: () => clip("copy"), v: paste }[k.toLowerCase()];
+    if (fn && !(k.toLowerCase() === "c" && getSelection().toString())) hit(fn);
+    return;
+  }
+  const step = (n) => choose(F.sel.size ? Math.max(0, Math.min(F.rows.length - 1, F.at + n)) : F.at, {});
+  const fn = { ArrowDown: () => step(1), j: () => step(1), ArrowUp: () => step(-1), k: () => step(-1), Home: () => choose(0), End: () => choose(F.rows.length - 1),
+    Enter: !onButton && (() => F.rows[F.at] && F.sel.size && activate(F.rows[F.at])), Backspace: () => (F.query || F.path !== "/") && open(F.query ? F.path : parent(F.path)),
+    u: () => $("#pick").click(), n: newFolder, F2: () => rename(), Delete: () => remove(), Escape: () => { F.sel.clear(); F.preview = null; F.clip = null; draw(); } }[k];
+  if (fn) hit(fn);
+});
+
+$("#pick").onchange = (e) => { upload([...e.target.files].map((file) => ({ file, rel: file.name }))); e.target.value = ""; };
+addEventListener("dragover", (e) => e.preventDefault());
+addEventListener("drop", (e) => e.preventDefault());
+connect();

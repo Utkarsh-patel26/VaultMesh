@@ -1,0 +1,249 @@
+"""Mounts the local WebDAV endpoint as a drive letter (rclone + WinFsp) or a folder (rclone + FUSE)."""
+
+import asyncio
+import os
+import secrets
+import subprocess
+import sys
+import time
+from collections import deque
+from pathlib import Path
+
+import aiohttp
+
+from . import tools
+
+WINDOWS = sys.platform == "win32"
+MOUNT_TIMEOUT = 120
+QUIET = ("--vfs-cache-mode", "symlinks not supported", "no hashes in common")
+
+if WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.CreateJobObjectW.restype = wintypes.HANDLE
+    _k32.OpenProcess.restype = wintypes.HANDLE
+    _k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    _k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    class _JobLimits(ctypes.Structure):
+        _fields_ = [("times", ctypes.c_int64 * 2), ("flags", wintypes.DWORD), ("working_set", ctypes.c_size_t * 2),
+                    ("processes", wintypes.DWORD), ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+                    ("scheduling", wintypes.DWORD), ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+    def _tie_to_us(pid: int) -> int:
+        """If VaultMesh dies, Windows ends rclone too, so no dead drive letter stays behind."""
+        job = _k32.CreateJobObjectW(None, None)
+        limits = _JobLimits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        _k32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+        handle = _k32.OpenProcess(0x0101, False, pid)  # terminate, set quota
+        _k32.AssignProcessToJobObject(job, handle)
+        _k32.CloseHandle(handle)
+        return job
+
+
+def used_letters() -> set[str]:
+    """Asks Windows for its table of drives. Never touches the drives: we may be the one serving them."""
+    mask = _k32.GetLogicalDrives() if WINDOWS else 0
+    return {chr(65 + i) for i in range(26) if mask >> i & 1}
+
+
+class Drive:
+    def __init__(self, engine):
+        self.e = engine
+        self.port = 0
+        self.token = secrets.token_urlsafe(32)
+        self.mounted: str | None = None
+        self.busy = ""
+        self._proc: asyncio.subprocess.Process | None = None
+        self._job = None
+        self._rc: tuple[str, aiohttp.BasicAuth] | None = None
+        self._tail: deque[str] = deque(maxlen=5)
+        self._queue: list[dict] = []
+        self._watchers: list[asyncio.Task] = []
+        self._lock = asyncio.Lock()
+
+    def view(self) -> dict:
+        used = used_letters()
+        return {"mounted": self.mounted, "busy": self.busy, "windows": WINDOWS,
+                "rclone": bool(tools.rclone_path(self.e.config.root)), "winfsp": tools.winfsp_installed(),
+                "letters": [x for x in "DEFGHIJKLMNOPQRSTUVWXYZ" if x not in used or self.mounted == f"{x}:"]}
+
+    def ready(self) -> bool:
+        return bool(self.port and tools.rclone_path(self.e.config.root) and tools.winfsp_installed())
+
+    def queue_view(self) -> list[dict]:
+        active = {t.path for t in self.e.transfers.values()}
+        return [{"id": "queued", "path": "/" + q["name"], "kind": "up", "total": q["size"], "done": 0,
+                 "state": "queued", "error": "", "started": 0} for q in self._queue if "/" + q["name"] not in active]
+
+    # ------------------------------------------------------------ mounting
+
+    def command(self, rclone: Path, target: str, rc_port: int) -> tuple[list[str], dict]:
+        c, cache = self.e.config, self.e.config.cache_root / "drive"
+        tmp = cache / "tmp"
+        tmp.mkdir(parents=True, exist_ok=True)
+        conf = cache / "rclone.conf"
+        conf.touch()
+        # Direct mode keeps only files opened for read-and-write, briefly; everything else streams through.
+        mode = (["--vfs-cache-mode=full", f"--vfs-cache-max-size={c['write_cache_gb']}G", "--vfs-cache-max-age=168h"]
+                if c["write_mode"] == "cache" else
+                ["--vfs-cache-mode=minimal", "--vfs-cache-max-age=1m", "--vfs-cache-poll-interval=15s"])
+        args = [str(rclone), "mount", "vaultmesh:", target, f"--config={conf}", f"--cache-dir={cache}", f"--temp-dir={tmp}",
+                *mode, "--vfs-write-back=3s", "--vfs-read-chunk-size=16M", "--vfs-read-chunk-size-limit=256M",
+                "--buffer-size=1M", "--dir-cache-time=5s", "--poll-interval=0", "--timeout=2h", "--contimeout=30s",
+                "--low-level-retries=10", "--transfers=2", "--no-checksum", "--log-level=NOTICE",
+                "--rc", f"--rc-addr=127.0.0.1:{rc_port}"]
+        args += [f"--volname={c['label']}"] if WINDOWS or sys.platform == "darwin" else []
+        args += ["-o", "FileSystemName=VaultMesh"] if WINDOWS else []
+        # A named remote keeps the cache folder stable, so interrupted uploads resume after a restart.
+        # Secrets go through the environment: command lines are visible to other processes.
+        env = {**os.environ, "TMP": str(tmp), "TEMP": str(tmp), "TMPDIR": str(tmp),
+               "RCLONE_CONFIG_VAULTMESH_TYPE": "webdav", "RCLONE_CONFIG_VAULTMESH_VENDOR": "owncloud",
+               "RCLONE_CONFIG_VAULTMESH_URL": f"http://127.0.0.1:{self.port}/dav",
+               "RCLONE_CONFIG_VAULTMESH_BEARER_TOKEN": self.token,
+               "RCLONE_RC_USER": "vaultmesh", "RCLONE_RC_PASS": secrets.token_urlsafe(24)}
+        return args, env
+
+    async def mount(self) -> None:
+        async with self._lock:
+            if self.mounted:
+                return
+            self.e._need_ready()
+            if not (rclone := tools.rclone_path(self.e.config.root)):
+                raise OSError("rclone is missing. Get it from the Drive panel.")
+            if not tools.winfsp_installed():
+                raise OSError("WinFsp is missing. Install it from the Drive panel.")
+            if WINDOWS:
+                free = self.view()["letters"]
+                letter = self.e.config["letter"]
+                if letter not in free:
+                    if not free:
+                        raise OSError("Every drive letter is taken.")
+                    self.e.log(f"Drive {letter}: is taken, using {free[-1]}: this time.")
+                    letter = free[-1]
+                target = f"{letter}:"
+            else:
+                target = self.e.config["mount_dir"] or str(Path.home() / "VaultMesh")
+                Path(target).mkdir(parents=True, exist_ok=True)
+            self.busy = "Mounting"
+            self.e.emit()
+            try:
+                await self._launch(rclone, target)
+            finally:
+                self.busy = ""
+                self.e.emit()
+
+    async def _launch(self, rclone: Path, target: str) -> None:
+        rc_port = _free_port()
+        args, env = self.command(rclone, target, rc_port)
+        self._tail.clear()
+        self._proc = proc = await asyncio.create_subprocess_exec(
+            *args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
+        if WINDOWS:
+            self._job = _tie_to_us(proc.pid)
+        self._rc = (f"http://127.0.0.1:{rc_port}", aiohttp.BasicAuth("vaultmesh", env["RCLONE_RC_PASS"]))
+        self._watchers = [asyncio.create_task(self._read_log(proc))]
+        deadline = time.monotonic() + MOUNT_TIMEOUT  # a cold start behind an antivirus scan can be slow
+        try:
+            while not (target[0] in used_letters() if WINDOWS else os.path.ismount(target)):
+                if proc.returncode is not None:
+                    await asyncio.sleep(0.2)
+                    raise OSError("rclone could not mount the drive. " + (self._tail[-1] if self._tail else ""))
+                if time.monotonic() > deadline:
+                    raise OSError("The drive did not appear within two minutes.")
+                await asyncio.sleep(0.3)
+        except BaseException:
+            await self._end()
+            raise
+        self.mounted = target
+        self._watchers += [asyncio.create_task(self._watch(proc)), asyncio.create_task(self._poll_queue())]
+        self.e.log(f"Drive mounted at {target}")
+
+    async def _read_log(self, proc) -> None:
+        async for raw in proc.stderr:
+            line = raw.decode(errors="replace").strip()
+            if line and not any(q in line for q in QUIET):
+                self._tail.append(line)
+                self.e.log(f"rclone: {line}")
+
+    async def _watch(self, proc) -> None:
+        await proc.wait()
+        if self._proc is proc:
+            self.mounted, self._proc, self._rc, self._queue = None, None, None, []
+            self.e.log("The drive was unmounted unexpectedly.", error=True)
+
+    async def unmount(self, force: bool = False) -> None:
+        async with self._lock:
+            if not self.mounted:
+                return
+            if not force:
+                self._queue = await self._pending()
+                if self._queue:
+                    raise ValueError(f"{len(self._queue)} file(s) are still waiting to upload. Try again when they finish.")
+            await self._end()
+            self.e.log("Drive unmounted.")
+
+    async def _end(self) -> None:
+        proc, self._proc, self.mounted = self._proc, None, None
+        if proc and proc.returncode is None:
+            try:
+                await self._ask("core/quit")
+                await asyncio.wait_for(proc.wait(), 5)
+            except (TimeoutError, OSError, aiohttp.ClientError):
+                if proc.returncode is None:
+                    proc.kill()
+                await proc.wait()
+        for w in self._watchers:
+            w.cancel()
+        self._watchers, self._rc, self._queue = [], None, []
+        if self._job:
+            _k32.CloseHandle(self._job)
+            self._job = None
+
+    # ------------------------------------------------------------ rclone's own upload queue
+
+    async def _ask(self, command: str) -> dict:
+        if not self._rc:
+            return {}
+        url, auth = self._rc
+        async with aiohttp.ClientSession(auth=auth, timeout=aiohttp.ClientTimeout(total=5)) as web:
+            async with web.post(f"{url}/{command}", json={}) as r:
+                return await r.json() if r.ok else {}
+
+    async def _pending(self) -> list[dict]:
+        try:
+            return (await self._ask("vfs/queue")).get("queue") or []
+        except (TimeoutError, OSError, aiohttp.ClientError):
+            return []
+
+    async def _poll_queue(self) -> None:
+        while True:
+            queue = await self._pending()
+            if queue != self._queue:
+                self._queue = queue
+                self.e.emit()
+            await asyncio.sleep(2)
+
+    async def forget(self, path: str) -> None:
+        """After a cancel: drop the copy rclone would otherwise keep retrying."""
+        if self.mounted and any("/" + q["name"] == path for q in await self._pending()):
+            await asyncio.to_thread(Path(self.mounted + path).unlink, missing_ok=True)
+
+    def open_in_files(self) -> None:
+        if not self.mounted:
+            raise ValueError("The drive is not mounted.")
+        if WINDOWS:
+            subprocess.Popen(["explorer.exe", self.mounted + "\\"])
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", self.mounted])
+
+
+def _free_port() -> int:
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]

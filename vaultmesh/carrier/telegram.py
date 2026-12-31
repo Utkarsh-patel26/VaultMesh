@@ -1,0 +1,365 @@
+"""The real carrier: a Telegram user account over MTProto (Telethon)."""
+
+import asyncio
+import random
+import time
+from collections import OrderedDict
+
+from telethon import TelegramClient, errors, functions, types, utils
+from telethon.sessions import StringSession
+
+from .. import __version__
+from ..sealing import BLOCK
+from . import FOLDER_MARK, HOLD_MARK, SNAPSHOT, Chat, Gone, Media, SignedOut, reblock
+
+SMALL = 10 * 1024 * 1024        # Telegram wants the "big file" calls above this
+PARALLEL_UPLOADS = 6
+PARALLEL_DOWNLOADS = 8
+MAX_FLOOD_WAIT = 3 * 3600
+LOCATION_TTL = 30 * 60
+ABOUT = "Files stored by VaultMesh. Deleting messages here deletes files. "
+HICCUPS = (ConnectionError, asyncio.TimeoutError, OSError, errors.ServerError, errors.TimedOutError)
+DEAD_SESSION = (errors.AuthKeyUnregisteredError, errors.AuthKeyDuplicatedError, errors.SessionRevokedError,
+                errors.SessionExpiredError, errors.UserDeactivatedError, errors.UserDeactivatedBanError)
+EXTENSIONS = {"video/mp4": ".mp4", "video/quicktime": ".mov", "video/x-matroska": ".mkv", "video/webm": ".webm",
+              "audio/mpeg": ".mp3", "audio/ogg": ".ogg", "audio/mp4": ".m4a", "audio/flac": ".flac",
+              "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "application/pdf": ".pdf",
+              "application/zip": ".zip"}
+
+
+def describe(msg, only_files: bool) -> Media | None:
+    """The file inside a message. Stickers never count; voice notes, GIFs and round videos are skipped
+    when `only_files` is set."""
+    media, date = msg.media, msg.date.timestamp()
+    when = msg.date.astimezone().strftime("%Y-%m-%d_%H%M%S")
+    if isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo):
+        size = utils._photo_size_byte_count(media.photo.sizes[-1])
+        return Media(msg.id, f"photo_{when}_{msg.id}.jpg", size, "image/jpeg", date, msg.message or "") if size else None
+    if not isinstance(media, types.MessageMediaDocument) or not isinstance(media.document, types.Document):
+        return None
+    doc = media.document
+    at = {type(a): a for a in doc.attributes}
+    audio, video = at.get(types.DocumentAttributeAudio), at.get(types.DocumentAttributeVideo)
+    if types.DocumentAttributeSticker in at:
+        return None
+    if only_files and (types.DocumentAttributeAnimated in at or (audio and audio.voice) or (video and video.round_message)):
+        return None
+    mime = (doc.mime_type or "").split(";")[0].strip().lower()
+    named = at.get(types.DocumentAttributeFilename)
+    if named and named.file_name:
+        name = named.file_name
+    elif audio and (audio.performer or audio.title):
+        name = " - ".join(x for x in (audio.performer, audio.title) if x) + EXTENSIONS.get(mime, ".mp3")
+    else:
+        name = f"{'video' if video else 'audio' if audio else 'file'}_{when}_{msg.id}{EXTENSIONS.get(mime, '')}"
+    return Media(msg.id, name, doc.size, mime, date, msg.message or "")
+
+
+class TelegramCarrier:
+    def __init__(self, api_id: int, api_hash: str, session: str | None = None, on_wait=lambda seconds: None):
+        self.client = TelegramClient(
+            StringSession(session), api_id, api_hash, device_model="VaultMesh", app_version=__version__,
+            system_version="Desktop", connection_retries=2, retry_delay=2, auto_reconnect=True,
+            flood_sleep_threshold=0)
+        self.on_wait = on_wait
+        self._blocked_until = 0.0
+        self._peers: dict[str, object] = {}
+        self._media: OrderedDict[tuple[str, int], tuple[object, float]] = OrderedDict()
+        self._downloads = asyncio.Semaphore(PARALLEL_DOWNLOADS)
+        self._phone: tuple[str, str] | None = None
+
+    # ------------------------------------------------------------ calls that survive bad weather
+
+    async def _call(self, make, tries: int = 4):
+        """Run make() again after flood waits and network hiccups."""
+        waited, attempt = 0.0, 0
+        while True:
+            while (pause := self._blocked_until - time.monotonic()) > 0:
+                await asyncio.sleep(pause)
+            try:
+                return await make()
+            except errors.FloodWaitError as e:
+                waited += e.seconds
+                if waited > MAX_FLOOD_WAIT:
+                    raise OSError(f"Telegram asks to wait {e.seconds // 60} more minutes. Try again later.") from e
+                self._blocked_until = max(self._blocked_until, time.monotonic() + e.seconds + 1)
+                self.on_wait(e.seconds)
+            except DEAD_SESSION as e:
+                raise SignedOut("Telegram ended this session.") from e
+            except HICCUPS:
+                attempt += 1
+                if attempt >= tries:
+                    raise
+                await asyncio.sleep(min(attempt * attempt, 20))
+                if not self.client.is_connected():
+                    try:
+                        await self.client.connect()
+                    except HICCUPS:
+                        pass
+
+    # ------------------------------------------------------------ signing in
+
+    async def connect(self) -> None:
+        await self.client.connect()
+
+    async def me(self) -> dict | None:
+        """The signed-in user, or None when the session is not authorised."""
+        try:
+            u = await self.client.get_me()
+        except DEAD_SESSION:
+            return None
+        return u and {"id": u.id, "name": utils.get_display_name(u), "username": u.username or "", "phone": u.phone or ""}
+
+    @property
+    def session(self) -> str:
+        return self.client.session.save()
+
+    async def qr(self, show) -> bool:
+        """Show QR codes until one is scanned. Returns True when a two-step password is still needed."""
+        login = await self.client.qr_login()
+        while True:
+            show(login.url, login.expires.timestamp())
+            try:
+                await login.wait()
+                return False
+            except errors.SessionPasswordNeededError:
+                return True
+            except TimeoutError:
+                await login.recreate()
+
+    async def send_code(self, phone: str) -> None:
+        sent = await self.client.send_code_request(phone)
+        self._phone = (phone, sent.phone_code_hash)
+
+    async def enter_code(self, code: str) -> bool:
+        """Returns True when a two-step password is still needed."""
+        if not self._phone:
+            raise ValueError("Ask for a code first.")
+        try:
+            await self.client.sign_in(self._phone[0], code, phone_code_hash=self._phone[1])
+            return False
+        except errors.SessionPasswordNeededError:
+            return True
+
+    async def enter_password(self, password: str) -> None:
+        await self.client.sign_in(password=password)
+
+    async def sign_out(self) -> None:
+        await self.client.log_out()
+
+    async def close(self) -> None:
+        await self.client.disconnect()
+
+    # ------------------------------------------------------------ chats
+
+    async def open_hold(self, saved: dict | None) -> dict:
+        """Find or create the main channel."""
+        if saved:
+            peer = types.InputPeerChannel(saved["id"], saved["hash"])
+            try:
+                await self._call(lambda: self.client(functions.channels.GetFullChannelRequest(peer)))
+                self._peers["hold"] = peer
+                return saved
+            except (errors.ChannelInvalidError, errors.ChannelPrivateError):
+                pass
+        mine = [d.entity async for d in self.client.iter_dialogs()
+                if isinstance(d.entity, types.Channel) and d.entity.creator and d.entity.broadcast and not d.entity.username]
+        for ch in sorted(mine, key=lambda c: c.title != "VaultMesh"):
+            full = await self._call(lambda ch=ch: self.client(functions.channels.GetFullChannelRequest(ch)))
+            if HOLD_MARK in (full.full_chat.about or ""):
+                break
+        else:
+            ch = await self._create("VaultMesh", HOLD_MARK)
+        self._peers["hold"] = utils.get_input_peer(ch)
+        return {"id": ch.id, "hash": ch.access_hash}
+
+    async def _create(self, title: str, mark: str):
+        res = await self._call(lambda: self.client(functions.channels.CreateChannelRequest(
+            title=title[:128], about=ABOUT + mark, broadcast=True)))
+        return res.chats[0]
+
+    async def _peer(self, chat: str):
+        if chat == "me":
+            return types.InputPeerSelf()
+        if chat not in self._peers and chat != "hold":
+            await self.chats()
+        if chat not in self._peers:
+            raise Gone("That chat is no longer in your account.")
+        return self._peers[chat]
+
+    async def chats(self) -> list[Chat]:
+        hold = self._peers.get("hold")
+        out = [Chat("me", "Saved Messages", "saved", True, True)]
+        async for d in self.client.iter_dialogs():
+            e = d.entity
+            if isinstance(e, types.Channel) and not e.left:
+                if hold and e.id == hold.channel_id:
+                    continue
+                key = f"c{e.id}"
+                out.append(Chat(key, e.title, "group" if e.megagroup else "channel", bool(e.creator), not e.username))
+            elif isinstance(e, types.Chat) and not (e.left or e.deactivated or e.migrated_to):
+                key = f"g{e.id}"
+                out.append(Chat(key, e.title, "group", bool(e.creator), True))
+            else:
+                continue
+            self._peers[key] = utils.get_input_peer(e)
+        return out
+
+    async def create(self, title):
+        ch = await self._create(title, FOLDER_MARK)
+        self._peers[f"c{ch.id}"] = utils.get_input_peer(ch)
+        return f"c{ch.id}"
+
+    async def rename(self, chat, title):
+        peer = await self._peer(chat)
+        try:
+            await self._call(lambda: self.client(functions.channels.EditTitleRequest(peer, title[:128])))
+        except errors.ChatNotModifiedError:
+            pass
+
+    # ------------------------------------------------------------ writing
+
+    async def put(self, chat, name, caption, size, chunks, progress=None):
+        peer = await self._peer(chat)
+        file_id = random.getrandbits(63)
+        blocks = reblock(chunks, BLOCK)
+        ready: list[tuple[bytes, bool]] = []
+        if size is None:  # small and big files use different calls: look ahead until we know
+            held = 0
+            async for b in blocks:
+                ready.append(b)
+                held += len(b[0])
+                if b[1]:
+                    size = held
+                if b[1] or held > SMALL:
+                    break
+        big = size is None or size > SMALL
+        total = -1 if size is None else -(-size // BLOCK)
+        sent = count = received = 0
+        flying: set[asyncio.Task] = set()
+
+        async def send(i: int, data: bytes, total: int) -> None:
+            nonlocal sent
+            request = (functions.upload.SaveBigFilePartRequest(file_id, i, total, data) if big
+                       else functions.upload.SaveFilePartRequest(file_id, i, data))
+            await self._call(lambda: self.client(request), tries=8)
+            sent += len(data)
+            if progress:
+                progress(sent)
+
+        async def land(limit: int) -> None:
+            while len(flying) > limit:
+                done, _ = await asyncio.wait(flying, return_when=asyncio.FIRST_COMPLETED)
+                flying.difference_update(done)
+                for t in done:
+                    t.result()
+
+        async def every():
+            for b in ready:
+                yield b
+            async for b in blocks:
+                yield b
+
+        try:
+            async for data, last in every():
+                received += len(data)
+                if last and total == -1:
+                    total = count + 1
+                flying.add(asyncio.create_task(send(count, data, total)))
+                count += 1
+                await land(PARALLEL_UPLOADS - 1)
+            await land(0)
+        finally:
+            for t in flying:
+                t.cancel()
+        if size is not None and received != size:
+            raise OSError(f"Upload stopped at {received} of {size} bytes")
+        handle = types.InputFileBig(file_id, count, name) if big else types.InputFile(file_id, count, name, "")
+        msg = await self._call(lambda: self.client.send_file(
+            peer, handle, caption=caption[:1000], parse_mode=None, force_document=True, silent=True,
+            attributes=[types.DocumentAttributeFilename(name)]))
+        self._remember(chat, msg)
+        return msg.id
+
+    async def delete(self, chat, ids):
+        peer = await self._peer(chat)
+        for i in range(0, len(ids), 100):
+            await self._call(lambda i=i: self.client.delete_messages(peer, ids[i:i + 100]))
+        for m in ids:
+            self._media.pop((chat, m), None)
+
+    async def forward(self, src, ids, dst):
+        a, b = await self._peer(src), await self._peer(dst)
+        got = await self._call(lambda: self.client.forward_messages(b, ids, a, drop_author=True, silent=True))
+        return [m.id if m else None for m in got]
+
+    async def pin(self, msg):
+        peer = await self._peer("hold")
+        notice = await self._call(lambda: self.client.pin_message(peer, msg, notify=False))
+        if notice is not None:  # every pin leaves a service message; do not let them pile up
+            await self.delete("hold", [notice.id])
+
+    # ------------------------------------------------------------ reading
+
+    def _remember(self, chat: str, msg) -> None:
+        self._media[chat, msg.id] = (msg.media, time.monotonic())
+        while len(self._media) > 5000:
+            self._media.popitem(last=False)
+
+    async def _locate(self, chat: str, msg: int, fresh: bool):
+        hit = self._media.get((chat, msg))
+        if hit and not fresh and time.monotonic() - hit[1] < LOCATION_TTL:
+            return hit[0]
+        peer = await self._peer(chat)
+        m = await self._call(lambda: self.client.get_messages(peer, ids=msg))
+        if m is None or not isinstance(m.media, types.MessageMediaDocument | types.MessageMediaPhoto):
+            raise Gone(f"Message {msg} was deleted on Telegram.")
+        self._remember(chat, m)
+        return m.media
+
+    async def block(self, chat, msg, index):
+        async def once(fresh: bool) -> bytes:
+            media = await self._locate(chat, msg, fresh)
+            it = self.client.iter_download(media, offset=index * BLOCK, request_size=BLOCK, limit=1)
+            try:
+                async for data in it:
+                    return bytes(data)
+                return b""
+            finally:
+                await it.close()
+
+        async with self._downloads:
+            try:
+                return await self._call(lambda: once(False))
+            except (errors.FileReferenceExpiredError, errors.FileReferenceInvalidError, errors.FilerefUpgradeNeededError):
+                return await self._call(lambda: once(True))
+
+    async def exists(self, chat, ids):
+        peer = await self._peer(chat)
+        got = await self._call(lambda: self.client.get_messages(peer, ids=ids))
+        return {m.id for m in got if m is not None and m.media is not None}
+
+    async def media(self, chat, after, only_files=False):
+        peer = await self._peer(chat)
+        filters = [types.InputMessagesFilterPhotoVideo(), types.InputMessagesFilterDocument(),
+                   types.InputMessagesFilterMusic()] if only_files else [None]
+        seen: set[int] = set()
+        for f in filters:
+            async for msg in self.client.iter_messages(peer, min_id=after, filter=f, wait_time=1):
+                if msg.id in seen or not msg.media:
+                    continue
+                seen.add(msg.id)
+                if info := describe(msg, only_files):
+                    self._remember(chat, msg)
+                    yield info
+
+    async def snapshots(self, after):
+        """Snapshot messages newer than `after`. History first: Telegram's search index lags."""
+        peer = await self._peer("hold")
+        found: set[int] = set()
+        for how in ({"limit": 40}, {"limit": 20, "filter": types.InputMessagesFilterPinned()}):
+            for m in await self._call(lambda how=how: self.client.get_messages(peer, **how)):
+                if m.file and m.file.name == SNAPSHOT and m.id > after:
+                    self._remember("hold", m)
+                    found.add(m.id)
+        return sorted(found)

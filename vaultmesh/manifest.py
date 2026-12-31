@@ -1,0 +1,608 @@
+"""The manifest: which files exist, where they sit in the tree, and which messages hold their bytes.
+
+Every node has a permanent id, so moving a folder with a million files changes one row. Every node
+also carries the stamp of its last change, and merging two computers is "newest stamp wins, per node"
+followed by a deterministic repair pass (see heal). No common ancestor is needed and the order in which
+computers exchange snapshots does not matter.
+
+Deleting marks a node dead but keeps its parts: that is the trash. Purging is a later, separate step.
+"""
+
+import json
+import re
+import sqlite3
+import time
+import uuid
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .clock import Clock
+
+ROOT = "root"
+NS = uuid.UUID("5b0f8a52-7d0e-4b43-9d0b-6a7a5f1f0c11")
+FORGET_AFTER = 180 * 86400
+COLUMNS = "id,parent,name,kind,size,parts,mtime,ctime,stamp,dead,batch,purged"
+
+
+class ManifestError(Exception):
+    """Base for tree errors; `status` is the HTTP status that describes it."""
+    status = 400
+
+
+class NotFound(ManifestError):
+    status = 404
+
+
+class Exists(ManifestError):
+    status = 412
+
+
+class NoParent(ManifestError):
+    status = 409
+
+
+class WrongKind(ManifestError):
+    status = 405
+
+
+@dataclass(slots=True)
+class Node:
+    id: str
+    parent: str
+    name: str
+    kind: str
+    size: int = 0
+    parts: list = field(default_factory=list)
+    mtime: float = 0
+    ctime: float = 0
+    stamp: str = ""
+    dead: float = 0
+    batch: str = ""
+    purged: int = 0
+
+    @property
+    def is_dir(self) -> bool:
+        return self.kind == "d"
+
+
+def fold(name: str) -> str:
+    return name.casefold()
+
+
+def split(path: str) -> list[str]:
+    out: list[str] = []
+    for seg in path.replace("\\", "/").split("/"):
+        if seg == "..":
+            if out:
+                out.pop()
+        elif seg and seg != ".":
+            out.append(seg)
+    return out
+
+
+_BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_RESERVED = re.compile(r"^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$", re.I)
+
+
+def safe_name(text: str, fallback: str = "unnamed") -> str:
+    """A name Windows accepts."""
+    name = re.sub(r"\s+", " ", _BAD.sub("_", text or "")).strip().rstrip(". ")
+    if _RESERVED.match(name):
+        name = "_" + name
+    if len(name) > 150:
+        stem, ext = split_ext(name)
+        name = stem[: 150 - len(ext[:12])] + ext[:12]
+    return name or fallback
+
+
+def split_ext(name: str) -> tuple[str, str]:
+    i = name.rfind(".")
+    return (name[:i], name[i:]) if i > 0 else (name, "")
+
+
+def fixed_id(text: str) -> str:
+    """Same text, same id, on every computer. Used for imports so they never duplicate."""
+    return uuid.uuid5(NS, text).hex
+
+
+def ref(part: dict) -> tuple[str, int]:
+    return part["c"], part["m"]
+
+
+def upload_id(part: dict) -> str:
+    """Identifies the uploaded bytes themselves; survives being forwarded to another channel."""
+    return part.get("u") or f"{part['c']}:{part['m']}"
+
+
+class Manifest:
+    def __init__(self, path: Path | str, device: str, now=time.time):
+        self._now = now
+        self.db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
+        self.db.executescript("""
+            PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+            CREATE TABLE IF NOT EXISTS nodes(
+              id TEXT PRIMARY KEY, parent TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+              size INTEGER NOT NULL, parts TEXT NOT NULL, mtime REAL NOT NULL, ctime REAL NOT NULL,
+              stamp TEXT NOT NULL, dead REAL NOT NULL, batch TEXT NOT NULL, purged INTEGER NOT NULL,
+              fold TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS by_place ON nodes(parent, fold) WHERE dead=0;
+            CREATE INDEX IF NOT EXISTS by_batch ON nodes(batch) WHERE dead>0;
+            CREATE TABLE IF NOT EXISTS shared(key TEXT PRIMARY KEY, value TEXT NOT NULL, stamp TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS local(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        """)
+        last = self.db.execute(
+            "SELECT max(s) FROM (SELECT max(stamp) s FROM nodes UNION ALL SELECT max(stamp) FROM shared)").fetchone()[0]
+        self.clock = Clock(device, last or "")
+        self.on_change = lambda: None
+        self._stats: dict | None = None
+        born = self._now()
+        self._root = Node(ROOT, "", "", "d", mtime=born, ctime=born)
+
+    def close(self) -> None:
+        self.db.close()
+
+    # ------------------------------------------------------------ plumbing
+
+    def _node(self, row) -> Node | None:
+        if row is None:
+            return None
+        n = Node(*row)
+        n.parts = json.loads(n.parts)
+        return n
+
+    def _query(self, where: str, *args) -> list[Node]:
+        return [self._node(r) for r in self.db.execute(f"SELECT {COLUMNS} FROM nodes WHERE {where}", args)]
+
+    def _write(self, n: Node, stamp: str | None = None) -> Node:
+        n.stamp = stamp or self.clock.tick()
+        self.db.execute(
+            "INSERT OR REPLACE INTO nodes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (n.id, n.parent, n.name, n.kind, n.size, json.dumps(n.parts, separators=(",", ":")),
+             n.mtime, n.ctime, n.stamp, n.dead, n.batch, n.purged, fold(n.name)))
+        return n
+
+    def _tx(self, quiet: bool = False):
+        return _Transaction(self, quiet)
+
+    def _touched(self) -> None:
+        self._stats = None
+        self.on_change()
+
+    # ------------------------------------------------------------ lookup
+
+    def by_id(self, node_id: str) -> Node | None:
+        if node_id == ROOT:
+            return self._root
+        return self._node(self.db.execute(f"SELECT {COLUMNS} FROM nodes WHERE id=?", (node_id,)).fetchone())
+
+    def child(self, parent: str, name: str) -> Node | None:
+        return self._node(self.db.execute(
+            f"SELECT {COLUMNS} FROM nodes WHERE parent=? AND fold=? AND dead=0", (parent, fold(name))).fetchone())
+
+    def find(self, path: str) -> Node | None:
+        node = self._root
+        for seg in split(path):
+            if not node.is_dir or (node := self.child(node.id, seg)) is None:
+                return None
+        return node
+
+    def need(self, path: str) -> Node:
+        if (n := self.find(path)) is None:
+            raise NotFound(f"{path} does not exist.")
+        return n
+
+    def children(self, node_id: str) -> list[Node]:
+        return self._query("parent=? AND dead=0 ORDER BY kind, fold", node_id)
+
+    def path_of(self, node: Node) -> str:
+        segs = []
+        seen = set()
+        while node and node.id != ROOT and node.id not in seen:
+            seen.add(node.id)
+            segs.append(node.name)
+            node = self.by_id(node.parent)
+        return "/" + "/".join(reversed(segs))
+
+    def top_of(self, node: Node) -> Node | None:
+        """The first-level folder a node lives under (or is)."""
+        while node and node.id != ROOT:
+            if node.parent == ROOT:
+                return node
+            node = self.by_id(node.parent)
+        return None
+
+    def subtree(self, node: Node) -> list[Node]:
+        out, queue = [node], [node] if node.is_dir else []
+        while queue:
+            for c in self.children(queue.pop().id):
+                out.append(c)
+                if c.is_dir:
+                    queue.append(c)
+        return out
+
+    def files(self) -> list[Node]:
+        return self._query("dead=0 AND kind='f'")
+
+    def search(self, text: str, limit: int = 200) -> list[Node]:
+        q = fold(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return self._query("dead=0 AND fold LIKE ? ESCAPE '\\' ORDER BY mtime DESC LIMIT ?", f"%{q}%", limit)
+
+    def stats(self) -> dict:
+        if self._stats is None:
+            f, d, b = self.db.execute("SELECT coalesce(sum(kind='f'),0), coalesce(sum(kind='d'),0), "
+                                      "coalesce(sum(size),0) FROM nodes WHERE dead=0").fetchone()
+            t = self.db.execute("SELECT count(*) FROM nodes WHERE dead>0 AND purged=0 AND kind='f'").fetchone()[0]
+            self._stats = {"files": f, "folders": d, "bytes": b, "trashed": t}
+        return self._stats
+
+    def live_refs(self) -> set[tuple[str, int]]:
+        """Messages something still needs, trash included."""
+        out = set()
+        for (parts,) in self.db.execute("SELECT parts FROM nodes WHERE purged=0 AND parts<>'[]'"):
+            out.update(ref(p) for p in json.loads(parts))
+        return out
+
+    # ------------------------------------------------------------ changes
+
+    def _place(self, path: str) -> tuple[Node, str]:
+        segs = split(path)
+        if not segs:
+            raise WrongKind("The top of the drive cannot be changed.")
+        parent = self.find("/".join(segs[:-1]))
+        if parent is None or not parent.is_dir:
+            raise NoParent(f"The folder for {path} does not exist.")
+        return parent, segs[-1]
+
+    def mkdir(self, path: str) -> Node:
+        parent, name = self._place(path)
+        if self.child(parent.id, name):
+            raise Exists(f"{path} already exists.")
+        now = self._now()
+        with self._tx():
+            return self._write(Node(uuid.uuid4().hex, parent.id, name, "d", mtime=now, ctime=now))
+
+    def mkdirs(self, path: str, fixed: str | None = None) -> Node:
+        """Create a folder and its parents. With `fixed`, ids derive from it so computers agree."""
+        node, done = self._root, ""
+        for seg in split(path):
+            done += "/" + seg
+            nxt = self.child(node.id, seg)
+            if nxt is None:
+                now = self._now()
+                nid = fixed_id(f"{fixed}{fold(done)}") if fixed else uuid.uuid4().hex
+                if fixed and self.by_id(nid):  # was deleted or moved: start a fresh folder
+                    nid = uuid.uuid4().hex
+                with self._tx():
+                    nxt = self._write(Node(nid, node.id, seg, "d", mtime=now, ctime=now))
+            elif not nxt.is_dir:
+                raise NoParent(f"{done} is a file.")
+            node = nxt
+        return node
+
+    def put(self, path: str, size: int, parts: list, mtime: float | None = None, node_id: str | None = None) -> Node:
+        """Create or replace a file. The replaced version goes to the trash."""
+        parent, name = self._place(path)
+        old = self.child(parent.id, name)
+        if old and old.is_dir:
+            raise WrongKind(f"{path} is a folder.")
+        now = self._now()
+        with self._tx():
+            if old:
+                if old.parts and old.parts != parts:
+                    prev = uuid.uuid4().hex
+                    self._write(Node(prev, old.parent, old.name, "f", old.size, old.parts, old.mtime, old.ctime,
+                                     dead=now, batch=prev))
+                old.size, old.parts, old.mtime = size, parts, mtime or now
+                return self._write(old)
+            return self._write(Node(node_id or uuid.uuid4().hex, parent.id, name, "f", size, parts, mtime or now, now))
+
+    def set_parts(self, node_id: str, before: list, after: list) -> bool:
+        """Swap storage references, unless the file changed meanwhile."""
+        n = self.by_id(node_id)
+        if n is None or n.parts != before:
+            return False
+        n.parts = after
+        with self._tx():
+            self._write(n)
+        return True
+
+    def touch(self, path: str, mtime: float) -> Node:
+        n = self.need(path)
+        if n.id != ROOT:
+            n.mtime = mtime
+            with self._tx():
+                self._write(n)
+        return n
+
+    def remove(self, path: str) -> Node:
+        n = self.need(path)
+        if n.id == ROOT:
+            raise WrongKind("The top of the drive cannot be deleted.")
+        with self._tx():
+            self._bury(n, purged=0)
+        return n
+
+    def _bury(self, node: Node, purged: int) -> None:
+        now = self._now()
+        for n in self.subtree(node):
+            n.dead, n.batch = now, node.id
+            n.purged = 1 if purged or (not n.is_dir and not n.parts) else 0
+            self._write(n)
+
+    def lose(self, node: Node) -> None:
+        """Drop a file whose bytes no longer exist; there is nothing to keep in the trash."""
+        with self._tx():
+            self._bury(node, purged=1)
+
+    def move(self, src: str, dst: str, overwrite: bool = True) -> Node:
+        n = self.need(src)
+        parent, name = self._place(dst)
+        if n.id == ROOT:
+            raise WrongKind("The top of the drive cannot be moved.")
+        up = parent
+        while up and up.id != ROOT:
+            if up.id == n.id:
+                raise WrongKind("A folder cannot be moved into itself.")
+            up = self.by_id(up.parent)
+        there = self.child(parent.id, name)
+        with self._tx():
+            if there and there.id != n.id:
+                if not overwrite:
+                    raise Exists(f"{dst} already exists.")
+                self._bury(there, purged=0)
+            n.parent, n.name = parent.id, name
+            return self._write(n)
+
+    def copy(self, src: str, dst: str, overwrite: bool = True) -> Node:
+        """Copies share the stored bytes, so they cost nothing."""
+        n = self.need(src)
+        parent, name = self._place(dst)
+        items = self.subtree(n)
+        if n.id == ROOT or any(i.id == parent.id for i in items):
+            raise WrongKind("A folder cannot be copied into itself.")
+        there = self.child(parent.id, name)
+        if there and there.id == n.id:
+            raise WrongKind("Source and destination are the same.")
+        with self._tx():
+            if there:
+                if not overwrite:
+                    raise Exists(f"{dst} already exists.")
+                self._bury(there, purged=0)
+            ids = {i.id: uuid.uuid4().hex for i in items}
+            now, source = self._now(), n.id
+            for i in items:
+                top = i.id == source
+                i.parent, i.name = (parent.id, name) if top else (ids[i.parent], i.name)
+                i.id, i.ctime = ids[i.id], now
+                self._write(i)
+            return self.by_id(ids[source])
+
+    def free_name(self, parent: str, name: str) -> str:
+        if not self.child(parent, name):
+            return name
+        stem, ext = split_ext(name)
+        i = 2
+        while self.child(parent, f"{stem} ({i}){ext}"):
+            i += 1
+        return f"{stem} ({i}){ext}"
+
+    # ------------------------------------------------------------ trash
+
+    def trash(self) -> list[Node]:
+        return self._query("dead>0 AND purged=0 AND batch=id ORDER BY dead DESC LIMIT 1000")
+
+    def restore(self, node_id: str) -> Node:
+        top = self.by_id(node_id)
+        if top is None or not top.dead or top.purged or top.batch != top.id:
+            raise NotFound("That item is no longer in the trash.")
+        with self._tx():
+            home = self.by_id(top.parent)
+            place = top.parent if home and not home.dead and home.is_dir else ROOT
+            name = self.free_name(place, top.name)
+            for n in self._query("batch=? AND dead>0 AND purged=0", top.id):
+                if n.id == top.id:
+                    n.parent, n.name = place, name
+                n.dead, n.batch = 0, ""
+                self._write(n)
+        return self.by_id(top.id)
+
+    def expire(self, before: float) -> list[dict]:
+        """Purge trash older than `before`. Returns parts that nothing references any more."""
+        old = self._query("dead>0 AND purged=0 AND dead<?", before)
+        return self._purge(old)
+
+    def empty_trash(self, node_id: str | None = None) -> list[dict]:
+        return self._purge(self._query("dead>0 AND purged=0" + (" AND batch=?" if node_id else ""),
+                                       *([node_id] if node_id else [])))
+
+    def _purge(self, nodes: list[Node]) -> list[dict]:
+        gone = [p for n in nodes for p in n.parts]
+        if nodes:
+            with self._tx():
+                for n in nodes:
+                    n.purged = 1  # parts stay listed so a stale snapshot is not mistaken for new work
+                    self._write(n)
+        self.db.execute("DELETE FROM nodes WHERE dead>0 AND purged=1 AND dead<?", (self._now() - FORGET_AFTER,))
+        return self.unused(gone)
+
+    def unused(self, parts: list[dict]) -> list[dict]:
+        if not parts:
+            return []
+        used = self.live_refs()
+        return list({ref(p): p for p in parts if ref(p) not in used}.values())
+
+    # ------------------------------------------------------------ settings that travel, and ones that do not
+
+    def shared(self, key: str, default=None):
+        row = self.db.execute("SELECT value FROM shared WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def shared_prefix(self, prefix: str) -> dict:
+        return {k[len(prefix):]: json.loads(v) for k, v in self.db.execute(
+            "SELECT key,value FROM shared WHERE substr(key,1,?)=?", (len(prefix), prefix)) if v != "null"}
+
+    def share(self, key: str, value) -> None:
+        with self._tx():
+            self.db.execute("INSERT OR REPLACE INTO shared VALUES(?,?,?)", (key, json.dumps(value), self.clock.tick()))
+
+    def local(self, key: str, default=None):
+        row = self.db.execute("SELECT value FROM local WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def set_local(self, key: str, value) -> None:
+        self.db.execute("INSERT OR REPLACE INTO local VALUES(?,?)", (key, json.dumps(value)))
+
+    def wipe(self) -> None:
+        self.db.executescript("DELETE FROM nodes; DELETE FROM shared; DELETE FROM local;")
+        self._stats = None
+
+    # ------------------------------------------------------------ exchange with other computers
+
+    def export(self) -> dict:
+        return {"format": "vaultmesh-manifest", "v": 1,
+                "nodes": [list(r) for r in self.db.execute(f"SELECT {COLUMNS} FROM nodes ORDER BY id")],
+                "shared": [list(r) for r in self.db.execute("SELECT key,value,stamp FROM shared ORDER BY key")]}
+
+    def merge(self, other: dict) -> tuple[bool, bool]:
+        """Fold in another computer's snapshot. Returns (we changed, they are missing something)."""
+        if other.get("format") != "vaultmesh-manifest" or other.get("v") != 1:
+            raise ValueError("This snapshot was written by an incompatible version.")
+        changed = behind = False
+        outvoted: list[Node] = []
+        with self._tx(quiet=True):
+            for table, rows, at in (("nodes", other["nodes"], 8), ("shared", other["shared"], 2)):
+                key = "id" if table == "nodes" else "key"
+                mine = dict(self.db.execute(f"SELECT {key},stamp FROM {table}"))
+                for r in rows:
+                    have = mine.pop(r[0], "")
+                    if table == "nodes" and have and have != r[at] and r[3] == "f":
+                        ours = self.by_id(r[0])
+                        loser = ours if r[at] > have else self._node(r)
+                        if not loser.purged and loser.parts:
+                            outvoted.append(loser)
+                    if r[at] > have:
+                        self.clock.observe(r[at])
+                        if table == "nodes":
+                            self.db.execute("INSERT OR REPLACE INTO nodes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                            (*r, fold(r[2])))
+                        else:
+                            self.db.execute("INSERT OR REPLACE INTO shared VALUES(?,?,?)", r)
+                        changed = True
+                    elif r[at] < have:
+                        behind = True
+                behind = behind or bool(mine)
+            if outvoted and self._rescue(outvoted):
+                changed = behind = True
+            if changed and self._heal():
+                behind = True
+        if changed:
+            self._stats = None
+        return changed, behind
+
+    def _rescue(self, outvoted: list[Node]) -> bool:
+        """Both computers replaced the same file: the version that lost goes to the trash. A version
+        is only new work if its upload is unknown here, including among purged items."""
+        known = {upload_id(p) for (t,) in self.db.execute("SELECT parts FROM nodes WHERE parts<>'[]'")
+                 for p in json.loads(t)}
+        saved = False
+        for n in outvoted:
+            ids = [upload_id(p) for p in n.parts]
+            if known.issuperset(ids):
+                continue
+            known.update(ids)
+            nid = fixed_id("outvoted:" + ",".join(ids))
+            self._write(Node(nid, n.parent, n.name, "f", n.size, n.parts, n.mtime, n.ctime,
+                             dead=self._now(), batch=nid))
+            saved = True
+        return saved
+
+    def _heal(self) -> bool:
+        """Repair what independent edits can break. Decisions depend only on merged data, so every
+        computer reaches the same result on its own."""
+        fixed = False
+        rows = {r[0]: Node(*r) for r in self.db.execute(f"SELECT {COLUMNS} FROM nodes")}
+        for n in rows.values():
+            n.parts = json.loads(n.parts)
+
+        def save(n: Node) -> None:
+            nonlocal fixed
+            fixed = True
+            self._write(n)
+
+        # Something was added to a folder that another computer deleted: the folder comes back.
+        for n in list(rows.values()):
+            while not n.dead and n.parent != ROOT:
+                up = rows.get(n.parent)
+                if up is None or not up.is_dir:
+                    n.parent = ROOT
+                    save(n)
+                    break
+                if up.dead:
+                    up.dead, up.batch, up.purged = 0, "", 0
+                    save(up)
+                n = up
+                if n.parent == ROOT:
+                    break
+                if n.id in self._chain(rows, n):
+                    break
+        # Two folders were moved into each other: the later move is undone to the top level.
+        for n in sorted((x for x in rows.values() if not x.dead and x.is_dir), key=lambda x: x.id):
+            loop = self._chain(rows, n)
+            if n.id in loop:
+                last = max((rows[i] for i in loop), key=lambda x: (x.stamp, x.id))
+                last.parent = ROOT
+                save(last)
+        # Same name in the same place: folders merge, files keep both copies.
+        while True:
+            places = defaultdict(list)
+            for n in rows.values():
+                if not n.dead:
+                    places[n.parent, fold(n.name)].append(n)
+            clashes = [sorted(g, key=lambda x: (x.kind, x.id)) for g in places.values() if len(g) > 1]
+            if not clashes:
+                return fixed
+            for keep, *rest in clashes:
+                for n in rest:
+                    if n.is_dir and keep.is_dir:
+                        for c in rows.values():
+                            if c.parent == n.id and not c.dead:
+                                c.parent = keep.id
+                                save(c)
+                        n.dead, n.batch, n.purged = self._now(), n.id, 1
+                    elif n.parts and n.parts == keep.parts:
+                        n.dead, n.batch, n.purged = self._now(), n.id, 1
+                    else:
+                        stem, ext = split_ext(n.name)
+                        n.name = f"{stem} (conflict {n.id[:6]}){ext}"
+                    save(n)
+
+    @staticmethod
+    def _chain(rows: dict, n: Node) -> list[str]:
+        """Ids met walking up from n; contains n itself only when it sits in a loop."""
+        out: list[str] = []
+        cur = rows.get(n.parent)
+        while cur is not None and cur.id not in out:
+            out.append(cur.id)
+            if cur.id == n.id:
+                break
+            cur = rows.get(cur.parent)
+        return out
+
+
+class _Transaction:
+    def __init__(self, m: Manifest, quiet: bool):
+        self.m = m
+        self.quiet = quiet
+
+    def __enter__(self):
+        self.nested = self.m.db.in_transaction
+        if not self.nested:
+            self.m.db.execute("BEGIN IMMEDIATE")
+
+    def __exit__(self, exc, *_):
+        if self.nested:
+            return
+        self.m.db.execute("ROLLBACK" if exc else "COMMIT")
+        if not exc and not self.quiet:
+            self.m._touched()

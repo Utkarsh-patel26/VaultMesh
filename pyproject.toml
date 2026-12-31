@@ -1,0 +1,46 @@
+[project]
+name = "vaultmesh"
+version = "0.1.0"
+description = "A drive letter, a file browser and an encrypted vault, stowed aboard your own Telegram account."
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [{ name = "Utkarsh Patel" }]
+license = { file = "LICENSE" }
+classifiers = ["Private :: Do Not Upload"]
+dependencies = [
+  "telethon>=1.40,<2",
+  "cryptg>=0.5",
+  "cryptography>=43",
+  "aiohttp>=3.10",
+  "segno>=1.6",
+]
+
+[project.optional-dependencies]
+desktop = ["pywebview>=5.3", "pystray>=0.19", "pillow>=10"]
+
+[project.scripts]
+vaultmesh = "vaultmesh.__main__:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.7"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["vaultmesh"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC"]
+# Blocking file calls are short and local; the loop is not shared with anything latency-critical.
+ignore = ["E501", "ASYNC109", "ASYNC110", "ASYNC230", "ASYNC240"]
