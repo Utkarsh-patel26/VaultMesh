@@ -1,5 +1,7 @@
-"""The window, the tray icon and starting with Windows."""
+"""The window and the tray icon."""
 
+import importlib.util
+import os
 import sys
 import threading
 import time
@@ -7,48 +9,86 @@ from pathlib import Path
 
 from .runtime import Runtime
 
-RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 ICON = Path(__file__).parent / "web" / "icon.png"
 
 
-def _launch_command() -> str:
-    exe = Path(sys.executable)
-    if getattr(sys, "frozen", False):
-        return f'"{exe}" --hidden'
-    quiet = exe.with_name("pythonw.exe")
-    return f'"{quiet if quiet.exists() else exe}" -m vaultmesh --hidden'
-
-
-def autostart() -> bool:
-    if sys.platform != "win32":
+def available() -> bool:
+    """Whether a window can be shown at all. A Linux server has no display."""
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         return False
-    import winreg
+    return importlib.util.find_spec("webview") is not None
+
+
+def once(fn):
+    """For events that fire on every page load."""
+    fired = threading.Event()
+
+    def run():
+        if not fired.is_set():
+            fired.set()
+            fn()
+    return run
+
+
+def on_qt_thread(fn) -> None:
+    from qtpy.QtCore import QObject, Signal
+    from qtpy.QtWidgets import QApplication
+
+    class Messenger(QObject):
+        sent = Signal()
+
+        def run(self):
+            fn()
+            self.deleteLater()
+    app = QApplication.instance()
+    m = Messenger()
+    m.moveToThread(app.thread())
+    m.sent.connect(m.run)
+    app.vaultmesh_messenger = m  # kept alive until it has run
+    m.sent.emit()
+
+
+def _qt_tray(rt: Runtime, show, quit_) -> None:
+    """On Linux pystray has no menu without extra system packages, and Qt is there anyway. Runs on Qt's own thread."""
+    from qtpy.QtGui import QIcon
+    from qtpy.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        return _no_tray(rt, "the desktop does not offer one")
+    app = QApplication.instance()
+    app.vaultmesh_menu, app.vaultmesh_tray = menu, tray = QMenu(), QSystemTrayIcon(QIcon(str(ICON)), app)  # kept alive
+    menu.addAction("Open VaultMesh", show)
+    menu.addAction("Open drive", lambda: rt.engine.drive.mounted and rt.engine.drive.open_in_files())
+    menu.addAction("Quit", quit_)
+    tray.setContextMenu(menu)
+    tray.activated.connect(lambda why: why == QSystemTrayIcon.ActivationReason.Trigger and show())
+    tray.show()
+
+
+def _no_tray(rt: Runtime, why: str) -> None:
+    rt.loop.call_soon_threadsafe(rt.engine.log, f"No tray icon here ({why}). Closing the window keeps VaultMesh running. "
+                                 "Start it again to bring the window back, or quit from Settings.")
+
+
+def _tray(rt: Runtime, window, show, quit_):
+    """None where there is no tray, as on plain GNOME."""
+    if sys.platform.startswith("linux"):
+        window.events.loaded += once(lambda: on_qt_thread(lambda: _qt_tray(rt, show, quit_)))
+        return None
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            winreg.QueryValueEx(k, "VaultMesh")
-            return True
-    except OSError:
-        return False
-
-
-def set_autostart(on: bool) -> None:
-    if sys.platform != "win32":
-        raise ValueError("Starting at sign-in is only available on Windows.")
-    import winreg
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
-        if on:
-            winreg.SetValueEx(k, "VaultMesh", 0, winreg.REG_SZ, _launch_command())
-        else:
-            try:
-                winreg.DeleteValue(k, "VaultMesh")
-            except FileNotFoundError:
-                pass
+        import pystray
+        from PIL import Image
+        tray = pystray.Icon("vaultmesh", Image.open(ICON), "VaultMesh", pystray.Menu(
+            pystray.MenuItem("Open VaultMesh", show, default=True),
+            pystray.MenuItem("Open drive", lambda: rt.engine.drive.open_in_files(), enabled=lambda _: bool(rt.engine.drive.mounted)),
+            pystray.MenuItem("Quit", quit_)))
+        tray.run_detached()
+        return tray
+    except Exception as e:  # noqa: BLE001 - each desktop fails in its own way, and the app works without a tray
+        return _no_tray(rt, type(e).__name__)
 
 
 def run(rt: Runtime, hidden: bool) -> None:
-    import pystray
     import webview
-    from PIL import Image
 
     webview.settings["ALLOW_DOWNLOADS"] = True
     quitting = threading.Event()
@@ -120,12 +160,10 @@ def run(rt: Runtime, hidden: bool) -> None:
 
     open_window(hidden)
     rt.server.on_show, rt.server.on_quit, rt.server.on_pick_folder = show, quit_, pick
-    tray = pystray.Icon("vaultmesh", Image.open(ICON), "VaultMesh", pystray.Menu(
-        pystray.MenuItem("Open VaultMesh", show, default=True),
-        pystray.MenuItem("Open drive", lambda: rt.engine.drive.open_in_files(), enabled=lambda _: bool(rt.engine.drive.mounted)),
-        pystray.MenuItem("Quit", quit_)))
-    tray.run_detached()
+    tray = _tray(rt, window, show, quit_)
     try:
-        webview.start()
+        # GTK would be tried first, but Qt is what this app installs.
+        webview.start(gui="qt" if sys.platform.startswith("linux") else None)
     finally:
-        tray.stop()
+        if tray:
+            tray.stop()

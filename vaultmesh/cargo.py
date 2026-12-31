@@ -224,6 +224,10 @@ class Cargo:
             task.add_done_callback(lambda t: t.cancelled() or t.exception())
         return await asyncio.shield(task)
 
+    def close(self) -> None:
+        for t in [*self._warming, *self._fetching.values()]:
+            t.cancel()
+
     async def verify(self, part: dict) -> bool | None:
         """Download a part and check it against its fingerprint and seal, without the cache.
         None means there is nothing to compare with: an import, or a seal this computer has no key for."""

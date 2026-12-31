@@ -100,6 +100,7 @@ async def test_a_copy_that_stops_leaves_nothing(files, monkeypatch):
     assert not files.m.files() and not files.drafts
 
 
+@pytest.mark.skipif(os.name != "nt", reason="only WinFsp locks files that way")
 async def test_a_file_in_transit_cannot_be_opened(files, monkeypatch):
     """Explorer asks about a file while copying it; that request must end at once."""
     monkeypatch.setattr(mount, "IN_MEMORY", MB)
@@ -175,6 +176,10 @@ async def test_reading_ahead(files):
     assert sorted(asked) == list(range(12))  # every block once, although reads and read-ahead overlap
 
 
+windows = pytest.mark.skipif(os.name != "nt", reason="only WinFsp locks files that way")
+
+
+@windows
 async def test_a_file_being_copied_out_refuses_others_but_a_playing_one_does_not(files, monkeypatch):
     data = bytes(4 * MB)
     await files.e.receive("/v.mkv", stream(data), len(data))
@@ -208,3 +213,42 @@ async def test_deleting_a_file_while_it_is_stored_is_not_a_failure(files):
     await closing
     await asyncio.sleep(0)
     assert not files.e.manifest.local("alerts") and not files.drafts and not (files.e.config.root / "unsent").exists()
+
+
+async def test_a_large_file_that_was_stored_cannot_grow(files, monkeypatch):
+    """The upload is over, so more bytes have nowhere to go. The program must hear that, and the file must survive."""
+    monkeypatch.setattr("vaultmesh.mount.IN_MEMORY", MB)
+    data = bytes(3 * MB)
+    fh = await asyncio.to_thread(write, files, "/big.bin", data)
+    draft = files.open_files[fh][0]
+    await asyncio.to_thread(draft.save)
+    await asyncio.to_thread(lambda: fails(errno.EACCES, files.write, "/big.bin", b"more", len(data), fh))
+    await asyncio.to_thread(files.release, "/big.bin", fh)
+    assert files.e.manifest.find("/big.bin").size == len(data) and not files.e.manifest.local("alerts")
+
+
+async def test_outside_windows_closing_reports_a_failed_upload(files, monkeypatch):
+    monkeypatch.setattr("vaultmesh.mount.WINDOWS", False)
+
+    async def broken(*a, **k):
+        raise OSError("down")
+    put, files.e.carrier.put = files.e.carrier.put, broken
+    fh = await asyncio.to_thread(write, files, "/a.txt", b"x")
+    await asyncio.to_thread(lambda: fails(errno.EIO, files.flush, "/a.txt", fh))
+    await asyncio.to_thread(files.release, "/a.txt", fh)
+    assert files.e.manifest.find("/a.txt") is None
+    files.e.carrier.put = put
+    fh = await asyncio.to_thread(write, files, "/a.txt", b"x")
+    await asyncio.to_thread(files.flush, "/a.txt", fh)
+    assert files.e.manifest.find("/a.txt").size == 1  # before `mv` deletes the original
+
+
+async def test_a_file_deleted_while_open_goes_to_the_trash_under_its_name(files):
+    await files.e.receive("/note.txt", stream(b"hello"), 5)
+    fh = await asyncio.to_thread(files.open, "/note.txt", os.O_RDONLY)
+    await asyncio.to_thread(files.rename, "/note.txt", "/.fuse_hidden0001")
+    assert (await asyncio.to_thread(files.getattr, "/.fuse_hidden0001"))["st_size"] == 5
+    assert await asyncio.to_thread(files.read, "/.fuse_hidden0001", 5, 0, fh) == b"hello"
+    assert ".fuse_hidden0001" not in await asyncio.to_thread(files.readdir, "/", 0)
+    await asyncio.to_thread(files.unlink, "/.fuse_hidden0001")
+    assert files.e.manifest.find("/note.txt") is None and [t.name for t in files.e.manifest.trash()] == ["note.txt"]

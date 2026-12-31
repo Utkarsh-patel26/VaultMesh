@@ -1,6 +1,7 @@
 """Helper programs: rclone (downloaded and checksum-verified) and WinFsp (installed through winget)."""
 
 import asyncio
+import functools
 import hashlib
 import io
 import os
@@ -8,7 +9,9 @@ import platform
 import re
 import shutil
 import sys
+import time
 import zipfile
+from ctypes.util import find_library
 from pathlib import Path
 
 import aiohttp
@@ -29,9 +32,27 @@ def rclone_path(root: Path) -> Path | None:
 
 def winfsp_installed() -> bool:
     if sys.platform != "win32":
-        return True
+        return not fuse_help()
     return any((Path(os.environ[v]) / "WinFsp/bin/winfsp-x64.dll").exists()
                for v in ("ProgramFiles(x86)", "ProgramFiles") if v in os.environ)
+
+
+@functools.lru_cache
+def _missing_fuse(_minute: int) -> str:
+    if sys.platform == "darwin":
+        libs = ("libfuse.2.dylib", "libfuse3.dylib", "libosxfuse.2.dylib", "libfuse-t.dylib")
+        if not any((Path("/usr/local/lib") / x).exists() for x in libs):
+            return "Install macFUSE from macfuse.github.io, or FUSE-T from fuse-t.org, then start VaultMesh again."
+    elif not (find_library("fuse3") or find_library("fuse")) or not (shutil.which("fusermount3") or shutil.which("fusermount")):
+        return "FUSE is missing. Install the package fuse3, for example with: sudo apt install fuse3"
+    elif not os.path.exists("/dev/fuse"):
+        return "This system does not offer /dev/fuse. In a container, start it with --device /dev/fuse --cap-add SYS_ADMIN."
+    return ""
+
+
+def fuse_help() -> str:
+    """What to do before a drive can be mounted, outside Windows. Empty when nothing is missing."""
+    return "" if sys.platform == "win32" else _missing_fuse(int(time.monotonic() // 5))  # looking takes a while
 
 
 async def fetch_rclone(root: Path, report=lambda text: None) -> Path:

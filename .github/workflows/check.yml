@@ -1,0 +1,47 @@
+name: Check
+# Linux on every push. macOS minutes count ten times, so that part runs only when started by hand:
+#   gh workflow run check.yml -f mac=true
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+    inputs:
+      mac: { type: boolean, default: false, description: Also check on macOS }
+permissions: { contents: read }
+concurrency: { group: check, cancel-in-progress: true }
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: sudo apt-get update -q && sudo apt-get install -yq fuse3 libegl1
+      - run: uv sync --frozen --all-extras
+      - run: uv run vaultmesh setup
+      - run: uv run python scripts/check.py
+      - run: uv run python scripts/check_folder.py
+
+  mac:
+    if: inputs.mac
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: brew install --cask macos-fuse-t/homebrew-cask/fuse-t || brew install --cask fuse-t
+      - run: ls -la /usr/local/lib | grep -i fuse
+      - run: uv sync --frozen --all-extras
+      - run: uv run vaultmesh setup
+      - run: uv run python scripts/check.py
+      - if: always()
+        timeout-minutes: 4
+        run: uv run python scripts/check_folder.py 100
+      - if: always()
+        timeout-minutes: 2
+        run: uv run python scripts/check_gui.py window.png
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: window, path: window.png, if-no-files-found: ignore, retention-days: 3 }

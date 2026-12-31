@@ -193,8 +193,8 @@ function drawBar() {
       ready && h("nav", { "aria-label": "Workspaces" }, SPACES.map(([id, label], i) =>
         h("button", { onclick: () => go(id), "aria-current": space === id && "page", title: `Press ${i + 1}` }, label))),
       ready && h("button.find", { onclick: openPalette }, h("span", "Search files or run a command"), h("kbd", "Ctrl K")),
-      ready && h("button.seg", { onclick: driveClick, title: d.mounted ? "Open in File Explorer" : "Drive settings" },
-        d.busy || (d.mounted ? `Drive ${d.mounted}` : "Drive off")),
+      ready && h("button.seg", { onclick: driveClick, title: d.mounted ? `Open in ${files()}` : "Drive settings" },
+        d.busy || (d.mounted ? (d.windows ? `Drive ${d.mounted}` : "Drive on") : "Drive off")),
       ready && S.vault.exists && h("span.seg.opt", S.vault.seal ? "Sealing uploads" : "Not sealing"),
       ready && h("button.seg.opt", { onclick: () => act("sync", {}, "Synced"), title: "Sync now", class: S.sync.error ? "bad" : "" },
         S.offline ? "Offline" : S.sync.error ? "Sync problem" : S.sync.pending ? "Saving list" : "In sync"),
@@ -696,22 +696,25 @@ function select(options, value, change) {
 // ---------------------------------------------------------------- settings
 
 let auto = false;
+const files = () => S.drive.windows ? "File Explorer" : navigator.platform.startsWith("Mac") ? "Finder" : "your file manager";
 
 function driveTile() {
   const d = S.drive, s = S.settings;
   return region("drive", [d, s.letter, s.label, s.auto_mount, s.start_hidden, auto], () => {
     const label = h("input", { value: s.label, maxLength: 32, onchange: (e) => set({ label: e.target.value }) });
     return h("section.tile", h("div.pad", h("h1", d.mounted ? `Mounted at ${d.mounted}` : "Drive"),
-      h("p.dim", "Shows your files in File Explorer, so any program can use them."),
+      h("p.dim", `Shows your files in ${files()}, so any program can use them.`),
       d.busy && h("p", d.busy + "."),
       !d.rclone && h("div.row.spread", h("span", "rclone is needed to mount the drive."), button("Download rclone", () => act("get-rclone", {}, "rclone is ready"), "main", { disabled: !!d.busy })),
-      !d.winfsp && h("div.row.spread", h("span", "WinFsp is needed too. Windows will ask for permission."), button("Install WinFsp", () => act("get-winfsp", {}, "WinFsp is ready"), "main", { disabled: !!d.busy })),
-      d.rclone && d.winfsp && h("div.row", d.mounted ? [button("Open in File Explorer", () => act("open-drive"), "main"), button("Unmount", () => act("unmount"))]
+      !d.winfsp && !d.windows && h("p.bad", d.fuse_help),
+      !d.winfsp && d.windows && h("div.row.spread", h("span", "WinFsp is needed too. Windows will ask for permission."), button("Install WinFsp", () => act("get-winfsp", {}, "WinFsp is ready"), "main", { disabled: !!d.busy })),
+      d.rclone && d.winfsp && h("div.row", d.mounted ? [button(`Open in ${files()}`, () => act("open-drive"), "main"), button("Unmount", () => act("unmount"))]
         : button("Mount drive", () => act("mount"), "main", { disabled: !!d.busy })),
       h("div.row", d.windows && h("label.field", h("span", "Letter"), select(d.letters.map((x) => [x, x + ":"]), s.letter, (v) => set({ letter: v }))),
-        h("label.field", h("span", "Name"), label)),
+        h("label.field", h("span", "Name"), label),
+        !d.windows && h("label.field", h("span", "Folder"), h("input", { value: d.folder, onchange: (e) => set({ mount_dir: e.target.value.trim() || null }) }))),
       check("Mount when VaultMesh starts", null, s.auto_mount, (on) => set({ auto_mount: on })),
-      d.windows && check("Start with Windows", "Opens quietly in the tray.", auto, async (on) => { const r = await act("autostart", { on }); if (r) auto = r.on; draw(); })));
+      check(d.windows ? "Start with Windows" : "Start when I sign in", d.windows ? "Opens quietly in the tray." : "Opens quietly in the background.", auto, async (on) => { const r = await act("autostart", { on }); if (r) auto = r.on; draw(); })));
   });
 }
 
@@ -728,7 +731,7 @@ function copyTile() {
       h("label.field", h("span", "Keep trash for, days"), h("input", { type: "number", min: 0, max: 365, value: s.trash_days, onchange: (e) => set({ trash_days: +e.target.value }) }))),
     h("div.row", h("label.field", h("span", "Upload limit"), select(LIMITS, s.up_limit_kb, (v) => set({ up_limit_kb: +v }))),
       h("label.field", h("span", "Download limit"), select(LIMITS, s.down_limit_kb, (v) => set({ down_limit_kb: +v })))),
-    check("Read-only", "Nothing can be changed or deleted, from here or from Explorer.", s.read_only, (on) => set({ read_only: on })),
+    check("Read-only", "Nothing can be changed or deleted, from here or from the drive.", s.read_only, (on) => set({ read_only: on })),
     h("p.dim", `The preview cache holds ${size(S.cache_bytes)} in ${s.cache_dir}`),
     h("div.row", button("Move cache", async () => {
       const got = await act("pick-folder").then((o) => o?.path);

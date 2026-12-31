@@ -11,9 +11,13 @@ import asyncio
 import errno
 import itertools
 import os
+import shutil
 import stat
+import subprocess
+import sys
 import threading
 import time
+from ctypes.util import find_library
 from pathlib import Path
 
 from .cargo import Locked
@@ -25,6 +29,8 @@ IN_MEMORY = 64 << 20     # files up to this size can be edited in place; larger 
 EARLY = 64 << 20         # the most that may arrive ahead of a missing block
 PREFETCH = 8 << 20
 WRITES = os.O_WRONLY | os.O_RDWR
+WINDOWS = os.name == "nt"
+ASIDE = "/.fuse_hidden"    # libfuse renames a deleted file to this while a program still has it open
 
 
 def fail(code: int) -> OSError:
@@ -73,7 +79,7 @@ class Draft:
             if self.gone or self.lost:
                 raise fail(errno.EIO)
             self._load()
-            if at < self.front and self.streamed:
+            if self.streamed and (at < self.front or not self.dirty):
                 self.files.say(f"{self.path} is too large to change in place. Copy it to your computer, change it and copy it back.")
                 raise fail(errno.EACCES)
             self.dirty = True
@@ -262,6 +268,7 @@ class Files:
         self.open_files: dict[int, tuple] = {}   # number -> (draft or None, node or None)
         self.reading: dict[int, int] = {}        # number -> where the last read ended
         self.copies_out = CopiesOut()
+        self.aside: dict[str, object] = {}       # deleted files that are still open, by the name libfuse gave them
         self._numbers = itertools.count(1)
         self._lock = threading.RLock()
         self._warm: set[asyncio.Task] = set()
@@ -306,7 +313,7 @@ class Files:
     def init_with_config(self, conn, config) -> None:
         import mfusepy
         self.session = mfusepy._libfuse.fuse_get_context().contents.fuse
-        if conn is not None and os.name == "nt":
+        if conn is not None and WINDOWS:
             conn.enable_capability(mfusepy.FuseCapability.CASE_INSENSITIVE)
 
     def statfs(self, path):
@@ -322,15 +329,17 @@ class Files:
     # -------------------------------------------------------- looking
 
     def _attributes(self, is_dir: bool, size: int, mtime: float) -> dict:
-        rights = 0o555 if self.e.config["read_only"] else 0o777
+        rights = 0o777 if WINDOWS else 0o755 if is_dir else 0o644
+        if self.e.config["read_only"]:
+            rights &= 0o555
         t = int(mtime * 1e9)
         return {"st_mode": (stat.S_IFDIR if is_dir else stat.S_IFREG) | rights, "st_nlink": 1, "st_size": size,
-                "st_mtime": t, "st_ctime": t, "st_atime": t, "st_birthtime": t}
+                "st_mtime": t, "st_ctime": t, "st_atime": t, "st_birthtime": t, **OWNER}
 
     def getattr(self, path, fh=None):
         if (d := self.drafts.get(fold(path))) and not d.gone and (d.dirty or d.node):
             return self._attributes(False, d.size, d.mtime or (d.node.mtime if d.node else time.time()))
-        n = self.call(self.m.find, path)
+        n = self.aside.get(path) or self.call(self.m.find, path)
         if n is None:
             raise fail(errno.ENOENT)
         return self._attributes(n.is_dir, n.size, n.mtime)
@@ -358,6 +367,8 @@ class Files:
         self.call(self._changing, self.m.remove, path)
 
     def unlink(self, path):
+        if self.aside.pop(path, None):
+            return
         with self._lock:
             d = self.drafts.pop(fold(path), None)
         if d:
@@ -374,6 +385,11 @@ class Files:
                 if d.streamed and d.dirty:
                     raise fail(errno.EBUSY)
                 d.save()
+        if ASIDE in new and ASIDE not in old:
+            node = self.call(self.m.find, old)
+            self.unlink(old)  # into the trash under its own name
+            self.aside[new] = node
+            return
         with self._lock:
             self.call(self._changing, self.e.move, old, new)
             for key, d in list(self.drafts.items()):
@@ -421,13 +437,13 @@ class Files:
         return self._number(self._draft(path, True), None)
 
     def open(self, path, flags):
-        if fold(path) in self.copies_out:
+        if WINDOWS and fold(path) in self.copies_out:
             raise fail(errno.EACCES)
         if flags & WRITES:
             self.call(self._changing, lambda: None)
         with self._lock:
             d = self.drafts.get(fold(path))
-            if d and d.in_transit and d.users:
+            if WINDOWS and d and d.in_transit and d.users:
                 # Never let this through: WinFsp locks the file while a block uploads and retries other openers without
                 # a pause, which freezes Explorer and burns a processor core for as long as the copy runs.
                 raise fail(errno.EACCES)
@@ -476,7 +492,17 @@ class Files:
         return self.wait(get())
 
     def flush(self, path, fh):
-        pass
+        """Outside Windows a program hears about problems only here, when it closes the file, and `mv` deletes the
+        original right after. An empty file waits for `release`: a shell closes its copy before anything is written."""
+        draft, _ = self.open_files[fh]
+        if WINDOWS or draft is None or draft.lost or draft.gone or not draft.size:
+            return
+        try:
+            draft.save()
+        except BaseException:
+            draft.lost = True
+            draft.abandon()
+            raise
 
     def fsync(self, path, datasync, fh):
         pass
@@ -517,7 +543,32 @@ class Files:
 
 
 OPERATIONS = {"statfs", "getattr", "readdir", "mkdir", "rmdir", "unlink", "rename", "utimens", "create", "open", "truncate",
-              "write", "read", "release"}
+              "write", "read", "flush", "release"}
+OWNER = {} if WINDOWS else {"st_uid": os.getuid(), "st_gid": os.getgid()}
+
+
+def _choose_library() -> None:
+    """FUSE 2 sends blocks of 4 KB, FUSE 3 of up to 1 MB. On macOS, FUSE-T is used when macFUSE is missing."""
+    lib = Path("/usr/local/lib")
+    if sys.platform == "darwin" and not (lib / "libfuse.2.dylib").exists() and (lib / "libfuse-t.dylib").exists():
+        os.environ.setdefault("FUSE_LIBRARY_PATH", str(lib / "libfuse-t.dylib"))
+    if sys.platform.startswith("linux") and "FUSE_LIBRARY_NAME" not in os.environ and find_library("fuse3"):
+        os.environ["FUSE_LIBRARY_NAME"] = "fuse3"
+
+
+def detach(target: str) -> None:
+    """Take a folder off the file system even when a program still uses it. Blocking: never call it from the engine's loop."""
+    if sys.platform == "darwin":
+        tries = [["umount", target], ["diskutil", "unmount", "force", target]]
+    else:
+        tool = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
+        tries = [[tool, "-u", target], [tool, "-uz", target]]
+    for command in tries:
+        try:
+            if subprocess.run(command, capture_output=True, timeout=10).returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 class Mount:
@@ -532,8 +583,13 @@ class Mount:
 
     def _run(self) -> None:
         try:
+            _choose_library()
             import mfusepy
-            options = {"volname": self._label, "FileSystemName": "VaultMesh", "uid": -1, "gid": -1} if os.name == "nt" else {}
+            options = {"fsname": "vaultmesh"}
+            if WINDOWS:
+                options = {"volname": self._label, "FileSystemName": "VaultMesh", "uid": -1, "gid": -1}
+            elif sys.platform == "darwin":
+                options = {"volname": self._label}
             mfusepy.FUSE(self.files, self.target, foreground=True, **options)
         except Exception as e:  # noqa: BLE001
             self.error = str(e) or type(e).__name__
@@ -550,4 +606,6 @@ class Mount:
 
             import mfusepy
             await asyncio.to_thread(mfusepy._libfuse.fuse_exit, ctypes.c_void_p(self.files.session))
+            if not WINDOWS:  # the request loop notices only when something wakes it
+                await asyncio.to_thread(detach, self.target)
         await asyncio.to_thread(self.thread.join, 15)

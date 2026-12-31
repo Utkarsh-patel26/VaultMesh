@@ -12,6 +12,9 @@ from pathlib import Path
 ROOT = Path(__file__).parent.parent
 
 
+sys.stdout.reconfigure(errors="replace")
+
+
 def run(name: str, *args: str) -> bool:
     start = time.time()
     p = subprocess.run([sys.executable, "-m", *args], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")

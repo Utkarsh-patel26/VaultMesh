@@ -418,10 +418,10 @@ class Server:
         await self.e.configure(values)
 
     async def act_autostart(self, on=None):
-        from . import desktop
+        from . import autostart
         if on is not None:
-            desktop.set_autostart(bool(on))
-        return {"on": desktop.autostart()}
+            autostart.turn(bool(on))
+        return {"on": autostart.is_on()}
 
     async def act_pick_folder(self):
         if not self.on_pick_folder:

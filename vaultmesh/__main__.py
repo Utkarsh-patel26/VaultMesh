@@ -2,7 +2,10 @@
 
 import argparse
 import asyncio
+import signal
+import socket
 import sys
+import threading
 import time
 import webbrowser
 from pathlib import Path
@@ -80,6 +83,24 @@ async def one_shot(args) -> int:
         await e.stop()
 
 
+def leave_when_told(rt) -> None:
+    """Quit properly on SIGTERM and SIGHUP, so no dead folder stays mounted after signing out. Must run before the drive
+    exists, or libfuse takes these signals and stops only the drive. A thread listens because Python runs handlers on
+    the main thread, which a window toolkit may keep busy."""
+    ours, theirs = socket.socketpair()
+    theirs.setblocking(False)
+    signal.set_wakeup_fd(theirs.fileno())
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda *_: None)
+
+    def listen():
+        while got := ours.recv(1):
+            if got[0] in (signal.SIGTERM, signal.SIGHUP) and rt.server and rt.server.on_quit:
+                rt.server.on_quit()
+    threading.Thread(target=listen, daemon=True).start()
+    rt.signals = theirs  # kept open
+
+
 def main(argv=None) -> int:
     args = parse(argv)
     if args.demo and args.data == config.home():
@@ -87,7 +108,7 @@ def main(argv=None) -> int:
     if args.command == "setup":
         print(asyncio.run(tools.fetch_rclone(args.data, print)))
         if not tools.winfsp_installed():
-            print("WinFsp is still needed for the drive letter: winget install WinFsp.WinFsp")
+            print(tools.fuse_help() or "WinFsp is still needed for the drive letter: winget install WinFsp.WinFsp")
         return 0
 
     from .runtime import Runtime, running
@@ -103,12 +124,14 @@ def main(argv=None) -> int:
             print(e, file=sys.stderr)
             return 1
 
+    from . import desktop
     rt = Runtime(args.data, args.demo, args.port)
+    if sys.platform != "win32":
+        leave_when_told(rt)
     rt.start()
     try:
-        if args.command == "serve" or args.browser:
+        if args.command == "serve" or args.browser or not desktop.available():
             print(rt.server.url, flush=True)
-            import threading
             done = threading.Event()
             rt.server.on_quit = done.set
             rt.server.on_show = lambda: webbrowser.open(rt.server.url)
@@ -120,7 +143,6 @@ def main(argv=None) -> int:
             except KeyboardInterrupt:
                 pass
         else:
-            from . import desktop
             desktop.run(rt, args.hidden or rt.engine.config["start_hidden"])
     finally:
         rt.stop()

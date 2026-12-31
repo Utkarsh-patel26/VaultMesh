@@ -2,6 +2,7 @@
 `mount.py`, or through rclone and the local WebDAV endpoint, which copies to disk first."""
 
 import asyncio
+import errno
 import os
 import secrets
 import subprocess
@@ -13,7 +14,7 @@ from pathlib import Path
 import aiohttp
 
 from . import tools
-from .mount import Mount
+from .mount import Mount, detach
 
 WINDOWS = sys.platform == "win32"
 MOUNT_TIMEOUT = 120
@@ -52,6 +53,28 @@ def used_letters() -> set[str]:
     return {chr(65 + i) for i in range(26) if mask >> i & 1}
 
 
+async def _is_mounted(target: str) -> bool:
+    """On a thread: looking at a mounted folder asks us, on the very loop this runs on."""
+    return target[0] in used_letters() if WINDOWS else await asyncio.to_thread(os.path.ismount, target)
+
+
+def _clear(target: str) -> None:
+    """Make sure the folder is there and empty. After a crash the dead mount is still attached to it."""
+    try:
+        os.statvfs(target)  # os.stat may still be answered from the system's memory
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        if e.errno not in (errno.ENOTCONN, errno.EIO, errno.ENXIO):
+            raise
+        detach(target)
+    if os.path.ismount(target):
+        raise OSError(f"Something is already mounted at {target}. Unmount it, or choose another folder in Settings.")
+    Path(target).mkdir(parents=True, exist_ok=True)
+    if any(n != ".DS_Store" for n in os.listdir(target)):
+        raise OSError(f"{target} has files in it, and the drive would hide them. Move them, or choose another folder in Settings.")
+
+
 class Drive:
     def __init__(self, engine):
         self.e = engine
@@ -72,9 +95,15 @@ class Drive:
     def direct(self) -> bool:
         return self.e.config["write_mode"] == "direct"
 
+    @property
+    def folder(self) -> str:
+        """Where the drive appears outside Windows."""
+        return self.e.config["mount_dir"] or str(Path.home() / self.e.config["label"].replace("/", " "))
+
     def view(self) -> dict:
         used = used_letters()
-        return {"mounted": self.mounted, "busy": self.busy, "windows": WINDOWS,
+        return {"mounted": self.mounted, "busy": self.busy, "windows": WINDOWS, "fuse_help": tools.fuse_help(),
+                "folder": None if WINDOWS else self.folder,
                 "rclone": self.direct or bool(tools.rclone_path(self.e.config.root)), "winfsp": tools.winfsp_installed(),
                 "letters": [x for x in "DEFGHIJKLMNOPQRSTUVWXYZ" if x not in used or self.mounted == f"{x}:"]}
 
@@ -122,7 +151,7 @@ class Drive:
             if not (rclone := tools.rclone_path(self.e.config.root)) and not self.direct:
                 raise OSError("rclone is missing. Get it from the Drive panel.")
             if not tools.winfsp_installed():
-                raise OSError("WinFsp is missing. Install it from the Drive panel.")
+                raise OSError(tools.fuse_help() or "WinFsp is missing. Install it from the Drive panel.")
             if WINDOWS:
                 free = self.view()["letters"]
                 letter = self.e.config["letter"]
@@ -133,8 +162,8 @@ class Drive:
                     letter = free[-1]
                 target = f"{letter}:"
             else:
-                target = self.e.config["mount_dir"] or str(Path.home() / "VaultMesh")
-                Path(target).mkdir(parents=True, exist_ok=True)
+                target = self.folder
+                await asyncio.to_thread(_clear, target)
             self.busy = "Mounting"
             self.e.emit()
             try:
@@ -146,7 +175,7 @@ class Drive:
     async def _go_direct(self, target: str) -> None:
         self._direct = m = Mount(self.e, target)
         deadline = time.monotonic() + 30
-        while not (target[0] in used_letters() if WINDOWS else os.path.ismount(target)):
+        while not await _is_mounted(target):
             if not m.alive or time.monotonic() > deadline:
                 self._direct = None
                 await m.stop()
@@ -180,7 +209,7 @@ class Drive:
         self._watchers = [asyncio.create_task(self._read_log(proc))]
         deadline = time.monotonic() + MOUNT_TIMEOUT  # a cold start behind an antivirus scan can be slow
         try:
-            while not (target[0] in used_letters() if WINDOWS else os.path.ismount(target)):
+            while not await _is_mounted(target):
                 if proc.returncode is not None:
                     await asyncio.sleep(0.2)
                     raise OSError("rclone could not mount the drive. " + (self._tail[-1] if self._tail else ""))

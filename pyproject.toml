@@ -17,7 +17,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-desktop = ["pywebview>=5.3", "pystray>=0.19", "pillow>=10"]
+desktop = [
+  "pywebview>=5.3",
+  "pystray>=0.19",
+  "pillow>=10",
+  # Linux: a window toolkit that comes with Python packages, so nothing has to be installed as root.
+  "PyQt6>=6.7; sys_platform == 'linux'",
+  "PyQt6-WebEngine>=6.7; sys_platform == 'linux'",
+  "QtPy>=2.4; sys_platform == 'linux'",
+]
 
 [project.scripts]
 vaultmesh = "vaultmesh.__main__:main"

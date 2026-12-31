@@ -363,6 +363,8 @@ class Engine:
         await self._stop_work(force=True)
         for j in list(self._jobs):
             j.cancel()
+        if self.cargo:
+            self.cargo.close()
         self.status = "stopped"
         self.manifest.close()
         for h in list(self._file_log.handlers):
@@ -884,13 +886,14 @@ class Engine:
             "trash_days": lambda v: min(365, max(0, int(v))), "import_minutes": lambda v: min(1440, max(5, int(v))),
             "import_time": lambda v: datetime.strptime(v, "%H:%M").strftime("%H:%M"),
             "theme": lambda v: safe_name(str(v))[:20], "cache_dir": lambda v: _folder(v),
+            "mount_dir": lambda v: str(Path(v).expanduser().absolute()) if v else None,
         }
         if unknown := set(values) - set(checks):
             raise ValueError(f"Unknown setting: {', '.join(unknown)}")
         clean = {k: checks[k](v) for k, v in values.items()}
         remount = self.drive.mounted and any(
             self.config[k] != clean.get(k, self.config[k])
-            for k in ("letter", "label", "write_mode", "write_cache_gb", "cache_dir", "read_only"))
+            for k in ("letter", "label", "mount_dir", "write_mode", "write_cache_gb", "cache_dir", "read_only"))
         if remount:
             await self.drive.unmount()  # refuses while uploads are waiting in the write cache
         self.config.update(**clean)
