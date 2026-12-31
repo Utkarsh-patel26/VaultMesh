@@ -195,3 +195,16 @@ async def test_a_file_being_copied_out_refuses_others_but_a_playing_one_does_not
     await asyncio.gather(one, two)
     await asyncio.sleep(0.4)
     await asyncio.to_thread(lambda: files.release("/v.mkv", files.open("/v.mkv", os.O_RDONLY)))
+
+
+async def test_deleting_a_file_while_it_is_stored_is_not_a_failure(files):
+    async def slow(*a, **k):
+        await asyncio.sleep(30)
+    files.e.carrier.put = slow
+    fh = await asyncio.to_thread(write, files, "/probe.tmp", b"x")
+    closing = asyncio.create_task(asyncio.to_thread(files.release, "/probe.tmp", fh))
+    await asyncio.sleep(0.2)
+    await asyncio.to_thread(files.unlink, "/probe.tmp")
+    await closing
+    await asyncio.sleep(0)
+    assert not files.e.manifest.local("alerts") and not files.drafts and not (files.e.config.root / "unsent").exists()

@@ -498,7 +498,8 @@ class Files:
             except BaseException as e:  # noqa: BLE001 - the program has already moved on; keep its data
                 draft.lost = True
                 draft.abandon()
-                self._keep(draft, e)
+                if not draft.gone:  # deleted while it was being stored: nobody wants it
+                    self._keep(draft, e)
         with self._lock:
             if self.drafts.get(fold(draft.path)) is draft and not draft.users:
                 del self.drafts[fold(draft.path)]
