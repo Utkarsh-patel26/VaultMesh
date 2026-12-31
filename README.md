@@ -14,7 +14,7 @@ You need Windows 10 or 11 and [uv](https://docs.astral.sh/uv/).
 
 ```powershell
 uv sync --all-extras
-uv run vaultmesh setup                 # downloads rclone and verifies its checksum
+uv run vaultmesh setup                 # optional: rclone, only for "Copy to disk first"
 winget install WinFsp.WinFsp          # the driver behind the drive letter; asks for permission
 .\VaultMesh.cmd                        # or: uv run vaultmesh
 ```
