@@ -923,5 +923,15 @@
   "Others on this network can join now, in Settings, Near you": "Others on this network can join now, in Settings, Near you",
   "Language": "Language",
   "The translation is a draft. Some messages stay English.": "The translation is a draft. Some messages stay English.",
-  "English": "English"
+  "English": "English",
+  "Unused messages removed": "Unused messages removed",
+  "Folder given a passphrase": "Folder given a passphrase",
+  "Protected folder opened": "Protected folder opened",
+  "Passphrase of a folder changed": "Passphrase of a folder changed",
+  "Passphrase of a folder removed": "Passphrase of a folder removed",
+  "Windows Hello set up or turned off": "Windows Hello set up or turned off",
+  "Vault opened with Windows Hello": "Vault opened with Windows Hello",
+  "Security key added": "Security key added",
+  "Vault opened with a security key": "Vault opened with a security key",
+  "Security key removed": "Security key removed"
 }

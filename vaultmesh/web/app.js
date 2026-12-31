@@ -642,7 +642,7 @@ const files = () => S.drive.windows ? "File Explorer" : navigator.platform.start
 
 function driveTile() {
   const d = S.drive, s = S.settings;
-  return region("drive", [d, s.letter, s.label, s.auto_mount, s.start_hidden, s.send_menu, auto], () => {
+  return region("drive", [d, s.write_mode, s.letter, s.label, s.auto_mount, s.start_hidden, s.send_menu, auto], () => {
     const label = h("input", { value: s.label, maxLength: 32, onchange: (e) => set({ label: e.target.value }) });
     return h("section.tile", h("div.pad", h("h1", d.mounted ? `Mounted at ${d.mounted}` : "Drive"),
       h("p.dim", `Shows your files in ${files()}, so any program can use them.`),
@@ -916,7 +916,8 @@ function devicesTile() {
 
 const DID = { open: "Opened", delete: "Deleted files", empty_trash: "Emptied the trash", vault_create: "Vault created", vault_unlock: "Vault opened", vault_lock: "Vault locked", vault_change: "Passphrase changed", vault_recover: "Vault opened with the recovery key",
   vault_rotate: "Vault key replaced", recovery_key: "Recovery key made", end_device: "Device signed out", restore_list: "Went back in time", rebuild: "Lost files looked for", make_key: "Key for a program made", drop_key: "Key for a program removed", key: "A program with a wrong key",
-  hook: "Notice address changed", save_copy: "Everything saved to a folder", backup_add: "Backup added", backup_drop: "Backup stopped", cast: "Played on another device", merge_duplicates: "Duplicates merged", sign_out: "Signed out", use_provider: "Storage changed", "log-damaged": "The log had been changed from outside" };
+  hook: "Notice address changed", save_copy: "Everything saved to a folder", backup_add: "Backup added", backup_drop: "Backup stopped", cast: "Played on another device", merge_duplicates: "Duplicates merged", sign_out: "Signed out", use_provider: "Storage changed", "log-damaged": "The log had been changed from outside",
+  drop_orphans: "Unused messages removed", folder_protect: "Folder given a passphrase", folder_unlock: "Protected folder opened", folder_change: "Passphrase of a folder changed", folder_unprotect: "Passphrase of a folder removed", hello: "Windows Hello set up or turned off", hello_open: "Vault opened with Windows Hello", fido_add: "Security key added", fido_open: "Vault opened with a security key", fido_drop: "Security key removed" };
 function accessTile() {
   return region("access", [access, S.settings.privacy], () => h("section.tile", h("div.pad", h("h1", "Who opened what"),
     h("p.dim", "Kept on this computer. Every line depends on the one before, so a changed or missing line is noticed."),

@@ -670,3 +670,20 @@ async def test_hindi(page):
     await shot(page, "hindi-safety")
     left = await page.evaluate("[...document.querySelectorAll('h1,h2,button')].map((x) => x.textContent).filter((x) => /^[A-Za-z ]{6,}$/.test(x))")
     assert len(left) < 8, left
+
+
+async def test_drive_for_one_folder(page):
+    e = page.engine
+    if not e.drive.view()["winfsp"]:
+        pytest.skip("no WinFsp or FUSE")
+    e.config.update(drives=[{"id": "d1", "folder": e.manifest.find("/Trips").id, "label": "Trips", "letter": "Y"},
+                            {"id": "d2", "folder": "gone", "label": "Old", "letter": "X"}])
+    e.emit()
+    await page.keyboard.press("4")
+    await page.wait_for_selector("h2:text('Drives for single folders')")
+    await page.wait_for_selector("text=Its folder was deleted")
+    await page.locator("h2:text('Drives for single folders')").scroll_into_view_if_needed()
+    await shot(page, "single-drives")
+    await page.click(".chat:has-text('Old') >> text=Remove")
+    await page.wait_for_selector("text=Its folder was deleted", state="detached")
+    assert [x["id"] for x in e.config["drives"]] == ["d1"]

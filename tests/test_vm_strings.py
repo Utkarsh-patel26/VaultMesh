@@ -19,3 +19,10 @@ def test_catalogues():
         file = strings.LANG / f"{lang}.json"
         missing = strings.missing(actual, json.loads(file.read_text("utf8")))
         assert not missing, json.dumps(missing)
+
+
+def test_audited_actions_have_words():
+    from vaultmesh.notices import AUDITED
+    page = strings.LANG.parents[2].joinpath("vaultmesh/web/app.js").read_text("utf8")
+    labels = page[page.index("const DID"):page.index("function accessTile")]
+    assert not [x for x in AUDITED if f"{x}: \"" not in labels]

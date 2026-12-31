@@ -923,5 +923,15 @@
   "Others on this network can join now, in Settings, Near you": "इस नेटवर्क के दूसरे लोग अब सेटिंग के \"आपके पास\" से जुड़ सकते हैं",
   "Language": "भाषा",
   "The translation is a draft. Some messages stay English.": "यह अनुवाद अभी मसौदा है। कुछ संदेश अंग्रेज़ी में रहेंगे।",
-  "English": "English"
+  "English": "English",
+  "Unused messages removed": "बेकार संदेश हटाए",
+  "Folder given a passphrase": "फ़ोल्डर को पासफ़्रेज़ दिया",
+  "Protected folder opened": "सुरक्षित फ़ोल्डर खोला",
+  "Passphrase of a folder changed": "फ़ोल्डर का पासफ़्रेज़ बदला",
+  "Passphrase of a folder removed": "फ़ोल्डर का पासफ़्रेज़ हटाया",
+  "Windows Hello set up or turned off": "Windows Hello सेट या बंद किया",
+  "Vault opened with Windows Hello": "Windows Hello से वॉल्ट खोला",
+  "Security key added": "सुरक्षा कुंजी जोड़ी",
+  "Vault opened with a security key": "सुरक्षा कुंजी से वॉल्ट खोला",
+  "Security key removed": "सुरक्षा कुंजी हटाई"
 }
