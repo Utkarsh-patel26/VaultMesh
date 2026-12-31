@@ -1,0 +1,137 @@
+"""Cutting files into blocks by their content, so equal pieces are stored once.
+
+The bytes themselves decide where to cut. Inserting a byte moves only the cuts around it, so an edited file shares most of
+its blocks with its earlier version. Media and very large files get even cuts: they are replaced, not edited.
+
+A part with a table (`b`) is a run of blocks inside one message: `at` is where it starts, `w` how much that message
+holds, both before sealing. Table rows are 16 bytes of SHA-256, 3 bytes of size and 3 bytes of stored size; a smaller
+stored size means the block is compressed with Zstandard.
+"""
+
+import base64
+import hashlib
+from bisect import bisect_left
+from collections.abc import AsyncIterator, Iterator
+
+import numpy as np
+
+ROW = 22
+WINDOW = 8
+LEAST, USUAL_BITS, MOST = 256 << 10, 20, 4 << 20   # cuts fall about 1 MB apart
+EVEN = 8 << 20
+# Never change this number or the ones above: new uploads would stop matching what is already stored.
+_ODD = np.uint64(0x9E3779B97F4A7C15)
+_RARE = np.uint64(1 << (64 - USUAL_BITS))
+
+
+def _cuts(data: bytes) -> np.ndarray:
+    """Offsets just after every window of 8 bytes whose hash is rare enough."""
+    found = []
+    for off in range(WINDOW):  # each pass looks at every eighth window, which needs no copying
+        n = (len(data) - off) // WINDOW
+        if n > 0:
+            words = np.frombuffer(data, "<u8", n, off)
+            # Minus one: a run of zeros hashes to 0 and must not be a cut at every byte.
+            found.append(np.flatnonzero(words * _ODD - np.uint64(1) < _RARE) * WINDOW + off + WINDOW)
+    return np.sort(np.concatenate(found)) if found else np.empty(0, np.int64)
+
+
+async def cut(source: AsyncIterator[bytes], even: bool, limit: int = EVEN) -> AsyncIterator[bytes]:
+    """`limit` is the most a message may hold, for the rare case that it is less than a block."""
+    usual, most = min(EVEN, limit), min(MOST, limit)
+    buf, marks, seen = bytearray(), [], 0  # marks are offsets in buf; `seen` bytes of it were searched
+
+    def ready(end: bool) -> int:
+        if even:
+            return usual if len(buf) >= usual else len(buf) if end else 0
+        i = bisect_left(marks, LEAST)
+        if i < len(marks) and marks[i] <= most:
+            return marks[i]
+        return most if len(buf) >= most else len(buf) if end else 0
+
+    def search() -> None:
+        nonlocal seen
+        back = min(seen, WINDOW - 1)
+        if len(buf) - seen + back >= WINDOW:
+            found = _cuts(bytes(buf[seen - back:]))
+            marks.extend(int(x) for x in found + (seen - back) if x > seen)
+        seen = len(buf)
+
+    async def pieces(end: bool):
+        nonlocal seen
+        while (n := ready(end)):
+            yield bytes(buf[:n])
+            del buf[:n]
+            seen = max(0, seen - n)
+            marks[:] = [m - n for m in marks if m > n]
+    async for data in source:
+        buf += data
+        if len(buf) - seen >= LEAST:
+            if not even:
+                search()
+            async for p in pieces(False):
+                yield p
+    if not even:
+        search()
+    async for p in pieces(True):
+        yield p
+
+
+def row(digest: bytes, size: int, stored: int) -> bytes:
+    return digest + size.to_bytes(3, "big") + stored.to_bytes(3, "big")
+
+
+def rows(part: dict) -> Iterator[tuple[bytes, int, int]]:
+    """(fingerprint, size, stored size) of each block in a part."""
+    raw = base64.b64decode(part["b"])
+    for i in range(0, len(raw), ROW):
+        yield raw[i:i + 16], int.from_bytes(raw[i + 16:i + 19], "big"), int.from_bytes(raw[i + 19:i + 22], "big")
+
+
+def digest(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()[:16]
+
+
+def whole(part: dict) -> int:
+    """How many bytes the message holds, before sealing."""
+    return part.get("w", part["n"])
+
+
+def join(pieces: list[tuple[dict, int, bytes, int, int]]) -> list[dict]:
+    """Turn (message, at, fingerprint, size, stored) in file order into parts, one for each unbroken run."""
+    parts: list[dict] = []
+    end = tables = None
+    for msg, at, h, size, stored in pieces:
+        if parts and end == at and parts[-1]["c"] == msg["c"] and parts[-1]["m"] == msg["m"]:
+            parts[-1]["n"] += size
+            tables[-1].append(row(h, size, stored))
+        else:
+            tables = [*(tables or []), [row(h, size, stored)]]
+            parts.append({k: msg[k] for k in ("u", "c", "m", "o", "s", "k", "w") if k in msg} | {"at": at, "n": size})
+        end = at + stored
+    for p, t in zip(parts, tables or [], strict=True):
+        p["b"] = base64.b64encode(b"".join(t)).decode()
+    return parts
+
+
+class Index:
+    """Where each known block is stored. Built from the file list when needed."""
+
+    def __init__(self) -> None:
+        self._at: dict[tuple, tuple] = {}
+
+    @staticmethod
+    def _key(h: bytes, size: int, chat: str, key: str) -> tuple:
+        return h, size, chat, key
+
+    def add(self, parts: list[dict]) -> None:
+        for p in parts:
+            if "b" not in p or not p.get("o"):
+                continue
+            msg, at = {k: p[k] for k in ("u", "c", "m", "o", "s", "k", "w") if k in p}, p["at"]
+            for h, size, stored in rows(p):
+                self._at.setdefault(self._key(h, size, p["c"], p.get("k", "")), (msg, at, h, size, stored))
+                at += stored
+
+    def find(self, h: bytes, size: int, chat: str, key: str) -> tuple | None:
+        return self._at.get(self._key(h, size, chat, key))
