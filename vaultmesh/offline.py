@@ -1,10 +1,14 @@
 """Files kept on this computer so they open without internet. They are stored exactly as Telegram has them: sealed
-files stay sealed. Whole parts are kept, one file each, and a download that was interrupted continues."""
+files stay sealed, in blocks encrypted for this computer. Whole parts are kept, one file each, and a download that was interrupted continues."""
 
 import asyncio
 import hashlib
+import os
 import shutil
 from pathlib import Path
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .chunks import digest, rows, whole
 from .manifest import Manifest, Node
@@ -12,10 +16,11 @@ from .sealing import BLOCK, PAYLOAD
 
 SPARE = 1 << 30      # never fill the disk completely
 AT_ONCE = 6
+BOX = 28             # what encryption adds to each block
 
 
 def _name(part: dict) -> str:
-    return f"{part['c']}_{part['m']}"
+    return f"{part['c']}_{part['m']}.box"
 
 
 def _blocks(part: dict) -> int:
@@ -26,6 +31,7 @@ class Offline:
     def __init__(self, engine, root: Path):
         self.e, self.m, self.root = engine, engine.manifest, root
         self.busy: dict | None = None
+        self._key = AESGCM(bytes.fromhex(engine.config["disk_key"]))
         self._ready = self._look()
         self._lock = asyncio.Lock()
 
@@ -61,13 +67,21 @@ class Offline:
 
         def get() -> bytes:
             with open(self.root / _name(part), "rb") as f:
-                f.seek(index * BLOCK)
-                return f.read(BLOCK)
+                return self._read(f, _name(part), index)
         try:
             return await asyncio.to_thread(get)
-        except OSError:  # removed behind our back
+        except (OSError, InvalidTag):  # removed or changed behind our back
             self._ready.pop(_name(part), None)
             return None
+
+    def _read(self, f, name: str, index: int) -> bytes:
+        f.seek(index * (BLOCK + BOX))
+        raw = f.read(BLOCK + BOX)
+        return self._key.decrypt(raw[:12], raw[12:], f"{name}:{index}".encode()) if raw else b""
+
+    def _boxed(self, name: str, index: int, data: bytes) -> bytes:
+        nonce = os.urandom(12)
+        return nonce + self._key.encrypt(nonce, data, f"{name}:{index}".encode())
 
     async def tend(self) -> None:
         """Fetch what is missing, drop what is no longer wanted."""
@@ -85,7 +99,7 @@ class Offline:
                     f.unlink(missing_ok=True)
             missing = [w for name, w in wanted.items() if name not in self._ready]
             total, done = sum(whole(p) for p, _ in missing), 0
-            if not missing or self.e.offline:
+            if not missing or self.e.offline or not self.e.in_hours():
                 return
             self.root.mkdir(parents=True, exist_ok=True)
             if shutil.disk_usage(self.root).free < total + SPARE:
@@ -102,17 +116,17 @@ class Offline:
 
     async def _fetch(self, part: dict, base: int) -> None:
         tmp, count = self.root / f"{_name(part)}.partial", _blocks(part)
-        at = min(tmp.stat().st_size // BLOCK if tmp.exists() else 0, count - 1)
+        at = min(tmp.stat().st_size // (BLOCK + BOX) if tmp.exists() else 0, count - 1)
 
         async def one(i: int) -> bytes:
             await self.e.cargo.down.wait(BLOCK)
             return await self.e.carrier.block(part["c"], part["m"], i)
         with open(tmp, "ab") as f:
-            f.truncate(at * BLOCK)
+            f.truncate(at * (BLOCK + BOX))
             while at < count:
                 many = [asyncio.ensure_future(one(i)) for i in range(at, min(count, at + AT_ONCE))]
                 try:
-                    data = b"".join(await asyncio.gather(*many))
+                    data = b"".join(self._boxed(_name(part), at + i, d) for i, d in enumerate(await asyncio.gather(*many)))
                 finally:
                     for t in many:
                         t.cancel()
@@ -121,7 +135,7 @@ class Offline:
                 if self.busy:
                     self.busy["done"] = min(base + at * BLOCK, self.busy["total"])
                     self.e.emit()
-        if "s" not in part and not await asyncio.to_thread(_intact, tmp, part):
+        if "s" not in part and not await asyncio.to_thread(self._intact, tmp, part):
             tmp.unlink()
             raise OSError("A downloaded file did not match its fingerprint. It will be fetched again.")
         tmp.replace(self.root / _name(part))
@@ -139,10 +153,18 @@ class Offline:
         self.m.set_local("offline", [])
         await self.tend()
 
-
-def _intact(path: Path, part: dict) -> bool:
-    with open(path, "rb") as f:
-        if "b" in part:  # never compressed when unsealed
-            f.seek(part["at"])
-            return all(digest(f.read(n)) == h for h, n, _ in rows(part))
-        return "h" not in part or hashlib.file_digest(f, "sha256").hexdigest()[:32] == part["h"]
+    def _intact(self, path: Path, part: dict) -> bool:
+        table = [(h, n) for h, n, _ in rows(part)] if "b" in part else []  # never compressed when unsealed
+        whole_hash, skip, buf = hashlib.sha256(), part.get("at", 0), bytearray()
+        with open(path, "rb") as f:
+            for i in range(_blocks(part)):
+                data = self._read(f, _name(part), i)
+                whole_hash.update(data)
+                buf += data[skip:]
+                skip = max(0, skip - len(data))
+                while table and len(buf) >= table[0][1]:
+                    h, n = table.pop(0)
+                    if digest(bytes(buf[:n])) != h:
+                        return False
+                    del buf[:n]
+        return not table and ("h" not in part or whole_hash.hexdigest()[:32] == part["h"])

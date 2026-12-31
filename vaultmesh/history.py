@@ -11,9 +11,13 @@ import re
 import shutil
 import sys
 import time
+from collections import defaultdict
+from contextlib import suppress
 from pathlib import Path
 
-from .manifest import Node, safe_name
+from . import retention
+from .carrier import Gone
+from .manifest import Node, content, ref, safe_name
 
 EVERY = 86400
 NAME = re.compile(r"^\d{4}-\d\d-\d\d \d{6}\.stow$")
@@ -54,7 +58,7 @@ class History:
             (self.folder / old["name"]).unlink(missing_ok=True)
         return f.name
 
-    def restore(self, name: str) -> dict:
+    async def restore(self, name: str) -> dict:
         self.e._check_writable()
         if not NAME.match(name) or not (self.folder / name).exists():
             raise ValueError("That copy of the file list is no longer there.")
@@ -66,10 +70,38 @@ class History:
         if data is None:
             raise ValueError("That copy was sealed with a different vault.")
         self.save(always=True)  # so this step can be undone the same way
-        out = self.m.rewind(data)
+        used, unsure = self.m.live_refs(), defaultdict(set)  # purged here, but maybe not deleted on Telegram yet
+        for n in data["nodes"]:
+            for p in json.loads(n[5]) if not n[9] else ():
+                if p.get("o") and ref(p) not in used:
+                    unsure[p["c"]].add(p["m"])
+        alive = set()
+        for chat, ids in unsure.items() if not self.e.offline else ():
+            ids = sorted(ids)
+            for i in range(0, len(ids), 100):
+                with suppress(Gone):
+                    alive |= {(chat, m) for m in await self.e.carrier.exists(chat, ids[i:i + 100])}
+        out = self.m.rewind(data, alive)
+        self.e._reindex()
         self.e.log(f"The file list is back to {name[:10]}: {out['restored']} item(s) restored, {out['removed']} moved to the trash, "
                    f"{len(out['missing'])} no longer on Telegram.")
         return out | {"missing": out["missing"][:200], "missing_count": len(out["missing"])}
+
+    def folder_as_of(self, path: str, when: float) -> dict:
+        """Put a folder as it was at a moment next to the current one. It shares the stored bytes, so it is instant."""
+        self.e._check_writable()
+        folder = self.m.need(path)
+        files = retention.as_of(self.m, folder, when)
+        if not files:
+            raise ValueError("Nothing from that time is kept for this folder.")
+        parent = self.m.path_of(folder).rpartition("/")[0]
+        home = self.m.need(parent or "/")
+        name = self.m.free_name(home.id, safe_name(f"{folder.name or 'Everything'} {time.strftime('%Y-%m-%d %H.%M', time.localtime(when))}"))
+        for rel, n in files:
+            self.m.mkdirs(f"{parent}/{name}/{rel}".rpartition("/")[0])
+            self.m.put(f"{parent}/{name}/{rel}", n.size, n.parts, n.mtime)
+        self.e.log(f"{len(files)} file(s) as of {time.strftime('%Y-%m-%d %H:%M', time.localtime(when))} are in {parent}/{name}.")
+        return {"path": f"{parent}/{name}", "files": len(files)}
 
     # ------------------------------------------------------------ everything to a folder
 
@@ -113,11 +145,14 @@ class History:
                 skipped += 1
                 continue
             begun = transfer.done
-            tmp = f.with_name(f.name + ".partial")
+            tmp = f.with_name(f"{f.name}.{hashlib.sha256(repr(content(n)).encode()).hexdigest()[:8]}.partial")  # says whose start it is
             try:
                 await asyncio.to_thread(f.parent.mkdir, parents=True, exist_ok=True)
-                with open(tmp, "wb") as out:
-                    async for chunk in self.e.cargo.fetch(n.parts, 0, n.size):
+                with open(tmp, "ab") as out:
+                    at = min(out.tell(), n.size)
+                    out.truncate(at)
+                    transfer.done += at
+                    async for chunk in self.e.cargo.fetch(n.parts, at, n.size):
                         await self.e.gate(transfer)
                         await asyncio.to_thread(out.write, chunk)
                         transfer.done += len(chunk)
@@ -129,7 +164,5 @@ class History:
                 failed.append(self.m.path_of(n))
                 transfer.done = begun + n.size
                 self.e.fail(f"Could not save {n.name}", e)
-            finally:
-                tmp.unlink(missing_ok=True)
         self.e.log(f"Saved {saved} file(s) to {root}, {skipped} were already there, {len(failed)} failed.", error=bool(failed))
         return {"saved": saved, "skipped": skipped, "failed": failed[:100]}

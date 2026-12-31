@@ -68,6 +68,20 @@ def unwrap(vault: dict, passphrase: str) -> bytes:
         raise WrongPassphrase("That passphrase does not open this vault.") from None
 
 
+def keep_old(master: bytes, old: bytes) -> dict:
+    """An earlier master key, readable with the current one."""
+    nonce = os.urandom(12)
+    return {"id": key_id(old), "nonce": b64(nonce), "box": b64(AESGCM(_ring(master)).encrypt(nonce, old, b"vaultmesh/old-key/1"))}
+
+
+def old_key(master: bytes, kept: dict) -> bytes:
+    return AESGCM(_ring(master)).decrypt(unb64(kept["nonce"]), unb64(kept["box"]), b"vaultmesh/old-key/1")
+
+
+def _ring(master: bytes) -> bytes:
+    return HKDF(hashes.SHA256(), 32, None, b"vaultmesh/ring/1").derive(master)
+
+
 def recovery_key(master: bytes) -> tuple[str, dict]:
     """A random key that opens the vault without the passphrase: what the owner writes down, and what is stored."""
     raw, nonce = os.urandom(20), os.urandom(12)

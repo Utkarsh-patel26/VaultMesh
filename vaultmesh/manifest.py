@@ -11,7 +11,6 @@ Deleting marks a node dead but keeps its parts: that is the trash. Purging is a 
 import hashlib
 import json
 import re
-import sqlite3
 import time
 import uuid
 from collections import defaultdict
@@ -19,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import chunks, query
+from . import chunks, database, query
 from .clock import Clock
 
 ROOT = "root"
@@ -135,10 +134,10 @@ def fingerprint(n: Node) -> tuple | None:
 
 
 class Manifest:
-    def __init__(self, path: Path | str, device: str, now=time.time):
+    def __init__(self, path: Path | str, device: str, now=time.time, key: str | None = None):
         self._now = now
-        self.db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
-        self.db.executescript("""
+        self.db = database.connect(path, key)
+        self.db.execute("""
             PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
             CREATE TABLE IF NOT EXISTS nodes(
               id TEXT PRIMARY KEY, parent TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
@@ -150,7 +149,7 @@ class Manifest:
             CREATE TABLE IF NOT EXISTS shared(key TEXT PRIMARY KEY, value TEXT NOT NULL, stamp TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS opens(id TEXT PRIMARY KEY, n INTEGER NOT NULL, at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS local(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        """)
+        """).fetchall()
         last = self.db.execute(
             "SELECT max(s) FROM (SELECT max(stamp) s FROM nodes UNION ALL SELECT max(stamp) FROM shared)").fetchone()[0]
         self.clock = Clock(device, last or "")
@@ -320,6 +319,10 @@ class Manifest:
         for (parts,) in self.db.execute("SELECT parts FROM nodes WHERE purged=0 AND parts<>'[]'"):
             out.update(ref(p) for p in json.loads(parts))
         return out
+
+    def every_ref(self) -> set[tuple[str, int]]:
+        """Every message this list ever knew, deleted files included."""
+        return {ref(p) for (t,) in self.db.execute("SELECT parts FROM nodes WHERE parts<>'[]'") for p in json.loads(t)}
 
     # ------------------------------------------------------------ changes
 
@@ -513,6 +516,12 @@ class Manifest:
         return self._purge(self._query("dead>0 AND purged=0" + (" AND batch=?" if node_id else ""),
                                        *([node_id] if node_id else [])))
 
+    def trashed(self) -> list[Node]:
+        return self._query("dead>0 AND purged=0")
+
+    def purge(self, nodes: list[Node]) -> list[dict]:
+        return self._purge(nodes)
+
     def _purge(self, nodes: list[Node]) -> list[dict]:
         gone = [p for n in nodes for p in n.parts]
         if nodes:
@@ -529,14 +538,14 @@ class Manifest:
         used = self.live_refs()
         return list({ref(p): p for p in parts if ref(p) not in used}.values())
 
-    def rewind(self, data: dict) -> dict:
+    def rewind(self, data: dict, alive: set = frozenset()) -> dict:
         """Make the tree look as it did in an earlier export. What came later goes to the trash, replaced contents become
         versions, and everything counts as a new change, so other computers follow. A file whose bytes were deleted
-        since is left as it is now and reported."""
+        since is left as it is now and reported. `alive` are messages that still exist although nothing here uses them."""
         if data.get("format") != "vaultmesh-manifest" or data.get("v") not in (1, 2):
             raise ValueError("This copy was written by an incompatible version.")
         then = {n.id: n for n in map(self._node, data["nodes"]) if not n.dead}
-        used, missing = self.live_refs(), []
+        used, missing = self.live_refs() | alive, []
         for n in list(then.values()):
             if any(p.get("o") and ref(p) not in used for p in n.parts):
                 missing.append(n.name)
@@ -583,7 +592,7 @@ class Manifest:
         self.db.execute("INSERT OR REPLACE INTO local VALUES(?,?)", (key, json.dumps(value)))
 
     def wipe(self) -> None:
-        self.db.executescript("DELETE FROM nodes; DELETE FROM shared; DELETE FROM local; DELETE FROM opens;")
+        self.db.execute("DELETE FROM nodes; DELETE FROM shared; DELETE FROM local; DELETE FROM opens;")
         self._stats = None
 
     # ------------------------------------------------------------ exchange with other computers

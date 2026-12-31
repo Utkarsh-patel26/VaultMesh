@@ -17,17 +17,18 @@ from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from . import chunks, sealing
+from . import chunks, rebuild, retention, sealing, sorter
 from .backup import Backups
 from .cargo import NO_INTERNET, BlockCache, Cargo, Locked
 from .carrier import MARK, SNAPSHOT, Gone, SignedOut
 from .carrier.local import LocalCarrier
 from .config import Config
+from .database import Unreadable
 from .drive import Drive
 from .guard import Frozen, Surge, looks_encrypted, sampled, secret_in, suspicious_rename
 from .harbor import Harbor
 from .history import History
-from .manifest import Manifest, NotFound, WrongKind, ref, safe_name, split
+from .manifest import Manifest, Node, NotFound, WrongKind, content, ref, safe_name, split
 from .offline import Offline
 from .session import screen_locked
 
@@ -42,6 +43,8 @@ LISTS_EVERY = 3600
 OFFLINE_EVERY = 60
 RETRY_OFFLINE = 15
 WATCH_LOCK = 5
+RESEAL_EVERY = 900
+SORT_EVERY = 30
 FLIGHT_KEPT = 86400          # what arrived of an upload that broke off
 GRACE = 900                  # how long other computers have to say that they use a message too
 
@@ -58,13 +61,14 @@ class Transfer:
     started: float = field(default_factory=time.time)
     task: asyncio.Task | None = None
     paused: bool = False
-    first: bool = False        # others of its kind wait for it
+    level: int = 0             # 1 before the others of its kind, -1 after them
+    background: bool = False   # keeps to the hours for background transfers
     held: set = field(default_factory=set)  # messages this upload shares blocks with
 
     def view(self) -> dict:
         return {"id": self.id, "path": self.path, "kind": self.kind, "total": self.total, "done": self.done,
                 "state": self.state, "error": self.error, "started": self.started,
-                "paused": self.paused, "first": self.first}
+                "paused": self.paused, "first": self.level > 0, "level": self.level}
 
 
 class Cancelled(Exception):
@@ -75,9 +79,9 @@ class Engine:
     def __init__(self, root: Path, demo: bool = False):
         self.config = Config(root)
         self.demo = demo
-        self.manifest = Manifest(root / "manifest.db", self.config["device"])
+        self.manifest = self._open_list()
         self.manifest.on_change = self._changed
-        self.cache = BlockCache(self.config.cache_root / "blocks", self.config["read_cache_mb"] << 20)
+        self.cache = BlockCache(self.config.cache_root / "blocks", self.config["read_cache_mb"] << 20, self._disk_key())
         self.carrier = None
         self.cargo: Cargo | None = None
         self.harbor = Harbor(self.manifest, self)
@@ -93,6 +97,8 @@ class Engine:
         self.user: dict | None = None
         self.qr: dict | None = None
         self.locked = False
+        self._old_keys: dict[str, bytes] = {}
+        self.resealing: dict | None = None
         self.sync_error = ""
         self.importing: dict | None = None
         self.revision = 0            # grows whenever the file tree changes
@@ -118,6 +124,22 @@ class Engine:
         self._file_log.addHandler(handler)
         if self.config.problem:
             self.log(self.config.problem)
+
+    def _disk_key(self) -> bytes:
+        return bytes.fromhex(self.config["disk_key"])
+
+    def _open_list(self) -> Manifest:
+        """Encrypted, because names tell a lot. If it does not open, it is set aside and the list comes from Telegram."""
+        path = self.config.root / "manifest.db"
+        try:
+            return Manifest(path, self.config["device"], key=self.config["disk_key"])
+        except Unreadable as e:
+            aside = path.with_name(time.strftime("manifest.unreadable-%Y%m%d-%H%M%S.db"))
+            path.replace(aside)
+            for extra in ("-wal", "-shm"):
+                path.with_name(path.name + extra).unlink(missing_ok=True)
+            self.config.problem = f"{e} It was set aside as {aside.name}, and the list is read from Telegram."
+            return Manifest(path, self.config["device"], key=self.config["disk_key"])
 
     # ------------------------------------------------------------ telling the interface
 
@@ -161,12 +183,16 @@ class Engine:
             "revision": self.revision, "has_key": bool(c["api_id"] and c["api_hash"]), "stats": self.manifest.stats(),
             "drive": self.drive.view(),
             "transfers": [t.view() for t in self.transfers.values()] + self.drive.queue_view(),
-            "vault": {"exists": self.has_vault, "locked": self.locked, "seal": c["seal_uploads"]},
+            "vault": {"exists": self.has_vault, "locked": self.locked, "seal": c["seal_uploads"],
+                      "left": self.manifest.local("reseal_left", 0), "resealing": self.resealing},
             "sync": {"pending": bool(self.manifest.local("dirty")), "at": self.manifest.local("synced_at"),
                      "error": self.sync_error},
             "paused": self.paused, "recovery": bool((self._vault() or {}).get("recovery")),
             "offline_files": {"busy": self.offline_files.busy, "bytes": self.offline_files.held, "count": len(self.offline_files.pins())},
             "backups": {"rows": self.backups.rows(), "running": self.backups.running},
+            "keep_rules": [{"id": i} | r for i, r in self.manifest.shared_prefix("keep:").items()],
+            "sort_rules": [{"id": i} | r for i, r in self.manifest.shared_prefix("sort:").items()],
+            "api_keys": [{k: v for k, v in key.items() if k != "hash"} for key in c["api_keys"]],
             "alerts": self.manifest.local("alerts", []), "frozen": len(self.frozen),
             "health": {"at": self.manifest.local("scrubbed_at"), "checked": len(self.manifest.local("checked", {}))},
             "imports": {"running": self.importing, "at": self.manifest.local("imported_at"),
@@ -175,7 +201,7 @@ class Engine:
                                            "write_cache_gb", "read_cache_mb", "trash_days", "import_auto", "import_mode",
                                            "import_minutes", "import_time", "start_hidden", "theme", "privacy", "read_only", "up_limit_kb",
                                            "down_limit_kb", "scrub_mb_day", "lock_minutes", "lock_with_screen",
-                                           "list_backups", "backup_minutes", "part_mb", "share_blocks")}
+                                           "list_backups", "backup_minutes", "part_mb", "share_blocks", "hours_from", "hours_to", "restore_days", "api_port", "shortcuts")}
             | {"cache_dir": str(c.cache_root), "data_dir": str(c.root), "api_id": c["api_id"]},
             "cache_bytes": self.cache.bytes, "log": list(self.lines)[-150:],
         }
@@ -338,7 +364,7 @@ class Engine:
             hold = await self.carrier.open_hold(self.config["hold"])
             self.config.update(hold=hold)
             self.manifest.set_local("user", self.user)
-        self.cargo = Cargo(self.carrier, self.cache, self._master)
+        self.cargo = Cargo(self.carrier, self.cache, self._master, self._key)
         self.cargo.part_size = self.config["part_mb"] << 20
         self._reindex()
         self.cargo.offline, self.cargo.reachable = self.offline_files, lambda: not self.offline
@@ -357,7 +383,8 @@ class Engine:
                  else f"Signed in as {self.user['name']}.")
         now = time.monotonic()
         self._due = {"pull": now + PULL_EVERY, "tend": now + 10, "check": now + 300, "sweep": now + 60, "push": now + 2,
-                     "scrub": now + 600, "lists": now + 120, "keep": now + 20, "lock": now + WATCH_LOCK}
+                     "scrub": now + 600, "lists": now + 120, "keep": now + 20, "lock": now + WATCH_LOCK,
+                     "reseal": now + 60, "sort": now + SORT_EVERY, "resume": now + 5}
         if self.offline:
             self._due["pull"] = now + RETRY_OFFLINE
         self.touched = time.monotonic()
@@ -444,6 +471,19 @@ class Engine:
         k = self.config["master_key"]
         return bytes.fromhex(k) if k else None
 
+    def _key(self, key: str) -> bytes | None:
+        """The master key with this id: the current one, or one from before a rotation."""
+        master, vault = self._master(), self._vault() or {}
+        if master is None or sealing.key_id(master) != vault.get("id"):
+            return None
+        if key == vault["id"]:
+            return master
+        if key not in self._old_keys:
+            if (kept := next((o for o in vault.get("old", []) if o["id"] == key), None)) is None:
+                return None
+            self._old_keys[key] = sealing.old_key(master, kept)
+        return self._old_keys[key]
+
     def _check_lock(self) -> None:
         v, k = self._vault(), self._master()
         self.locked = bool(v) and (k is None or sealing.key_id(k) != v["id"])
@@ -484,7 +524,7 @@ class Engine:
     async def _rewrap(self, master: bytes, passphrase: str) -> None:
         was = self._vault() or {}
         new = await asyncio.to_thread(sealing.wrap, master, passphrase)
-        self.manifest.share("vault", new | {k: was[k] for k in ("recovery",) if k in was})
+        self.manifest.share("vault", new | {k: was[k] for k in ("recovery", "old") if k in was})
 
     async def vault_lock(self) -> None:
         """Forget the key on this computer until the passphrase is entered again."""
@@ -498,6 +538,7 @@ class Engine:
                     await self.exchange()
         self.manifest.set_local("seal_choice", self.config["seal_uploads"])
         self.config.update(master_key=None)
+        self._old_keys.clear()
         self.cache.clear()
         self._check_lock()
         self.log("Vault locked.")
@@ -522,6 +563,80 @@ class Engine:
         await self.pull()  # the newest list first, so ours is based on it
         await self._rewrap(master, passphrase)
         self.log("The vault was opened with the recovery key and has a new passphrase.")
+
+    async def vault_rotate(self, passphrase: str) -> None:
+        """Replace the master key. Earlier ones stay in the vault, sealed with the new one, so everything stays readable
+        while files are sealed again in the background."""
+        self._check_writable()
+        await self.exchange()
+        if not (vault := self._vault()) or self.locked:
+            raise ValueError("Unlock the vault first.")
+        old = await asyncio.to_thread(sealing.unwrap, vault, passphrase)
+        new = sealing.os.urandom(32)
+        ring = [old, *(self._key(o["id"]) for o in vault.get("old", []))]
+        after = await asyncio.to_thread(sealing.wrap, new, passphrase)
+        after["old"] = [sealing.keep_old(new, k) for k in ring]
+        self.config.update(master_key=new.hex())
+        self.manifest.share("vault", after)
+        self._check_lock()
+        try:
+            await self.exchange()
+        except Exception:  # nobody else has seen the new key: go back, so two computers cannot change it at once
+            self.config.update(master_key=old.hex())
+            self.manifest.share("vault", vault)
+            self._check_lock()
+            raise
+        self.log("The vault has a new key. Files are sealed again with it in the background. Make a new recovery key; the old one no longer works.")
+        self._due["reseal"] = time.monotonic() + 5
+
+    def _outdated(self) -> list[dict]:
+        """Stored contents still sealed with an earlier key, smallest first, trash included."""
+        now = (self._vault() or {}).get("id")
+        seen, out = set(), []
+        for n in self.manifest.stored():
+            if any("s" in p and p["k"] != now for p in n.parts) and content(n) not in seen:
+                seen.add(content(n))
+                out.append(n)
+        return sorted(out, key=lambda n: (n.size, n.id))
+
+    async def reseal(self) -> None:
+        """Send what an earlier key sealed again. One file at a time and only while nothing else moves; a restart
+        continues where it stopped, because each finished file already counts."""
+        todo = [n for n in self._outdated() if all(p.get("o") for p in n.parts)] if self.has_vault and not self.locked else []
+        self.manifest.set_local("reseal_left", len(todo))
+        if not todo or self._needs_attention() or self.config["read_only"] or not self.in_hours():
+            return
+        try:
+            for i, n in enumerate(todo):
+                path = self.manifest.path_of(n)
+                self.resealing = {"done": i, "total": len(todo), "name": n.name}
+                t = Transfer(path, "reseal", n.size)
+                self.transfers[t.id] = t
+
+                def progress(done: int, t=t) -> None:
+                    t.done = done
+                    self.emit()
+                try:
+                    fresh = await self.cargo.stow(self.cargo.fetch(n.parts, 0, n.size), n.size, path, n.parts[0]["c"], True, progress,
+                                                  mtime=n.mtime, held=t.held, landed=lambda parts, t=t, path=path: self._land(t.id, path, parts))
+                    unused = self.manifest.share_parts(Node(n.id, "", n.name, "f", parts=fresh), n)
+                    self._settle(t.id, keep=False)
+                    self.cargo.index.add(fresh)
+                    self._purged(unused + self.manifest.unused(fresh))  # the latter when the file changed meanwhile
+                finally:
+                    del self.transfers[t.id]
+                self.manifest.set_local("reseal_left", len(todo) - i - 1)
+                if self._needs_attention() or not self.in_hours():
+                    return
+            self.log(f"{len(todo)} file(s) are now sealed with the new key.")
+        finally:
+            self.resealing = None
+            self.emit()
+
+    def in_hours(self) -> bool:
+        """Whether background transfers may run now."""
+        a, b, now = self.config["hours_from"], self.config["hours_to"], time.strftime("%H:%M")
+        return not a or not b or a == b or (a <= now < b if a < b else now >= a or now < b)
 
     async def _watch_lock(self) -> None:
         minutes, now = self.config["lock_minutes"], time.monotonic()
@@ -558,6 +673,8 @@ class Engine:
         if info["sealed"]:
             master = self._master()
             if master is None or sealing.key_id(master) != info["vault"]["id"]:
+                master = self._key(info["vault"]["id"])
+            if master is None:
                 self._foreign_vault = info["vault"]
                 return None
             self._foreign_vault = None
@@ -604,6 +721,33 @@ class Engine:
             self._changed()
         self.emit()
         return behind
+
+    async def rebuild(self) -> dict:
+        """Put the list together again from the messages themselves. Only adds files; existing ones stay as they are."""
+        self._check_writable()
+        if self.offline:
+            raise OSError(NO_INTERNET)
+        masters = [m for m in [self._master(), *(self._key(o["id"]) for o in (self._vault() or {}).get("old", []))] if m]
+        async with self._exchange, self._chores_lock:
+            for msg in await self.carrier.snapshots(self.manifest.local("snapshot", 0)):  # unreadable, or we would have it
+                self.manifest.set_local("snapshot", msg)
+            known, found, skipped = self.manifest.every_ref(), 0, 0
+            chats = ["hold", *(c.chat for c in await self.carrier.chats() if c.kind == "channel" and c.mine and c.private)]
+            for chat in chats:
+                async for path, size, parts, mtime in rebuild.files(self.cargo, chat, masters, known):
+                    ids = {p["m"] for p in parts}
+                    if len(await self.carrier.exists(chat, list(ids))) < len(ids):
+                        skipped += 1
+                        continue
+                    folder, _, name = ("/" + "/".join(split(path))).rpartition("/")
+                    if (n := self.manifest.find(f"{folder}/{name}")) and (n.is_dir or not n.id.startswith("r-")):
+                        name = self.manifest.free_name(self.manifest.mkdirs(folder).id, name)
+                    self.manifest.mkdirs(folder)
+                    self.manifest.put(f"{folder}/{name}", size, parts, mtime, f"r-{uuid.uuid4().hex}")
+                    found += 1
+        self._reindex()
+        self.log(f"{found} file(s) were found again on Telegram." + (f" {skipped} were incomplete." if skipped else ""))
+        return {"found": found, "incomplete": skipped}
 
     async def exchange(self) -> None:
         """Pull, then publish our state if it holds anything new. Never publishes without pulling first."""
@@ -656,10 +800,13 @@ class Engine:
                 "check": (self.harbor.notice_deletions, CHECK_EVERY, "Could not check for deleted messages"),
                 "sweep": (self.sweep, SWEEP_EVERY, "Could not clean up"),
                 "scrub": (self.scrub, SCRUB_EVERY, "Could not check stored files"),
+                "reseal": (self.reseal, RESEAL_EVERY, "Could not seal files with the new key"),
                 "lists": (self.history.tend, LISTS_EVERY, "Could not save a copy of the file list"),
+                "sort": (self._sort, SORT_EVERY, "Could not sort files"),
                 "keep": (self.offline_files.tend, OFFLINE_EVERY, "Could not keep files on this computer"),
+                "resume": (self._resume_copy, 0, "Could not continue saving files"),
                 "lock": (self._watch_lock, WATCH_LOCK, "Could not lock the vault")}
-        apart = {"keep", "lock", "lists"}  # may take long, or must not wait for something that does
+        apart = {"keep", "lock", "lists", "reseal"}  # may take long, or must not wait for something that does
         while True:
             await asyncio.sleep(1)
             now = time.monotonic()
@@ -692,7 +839,8 @@ class Engine:
                 except Exception as e:  # noqa: BLE001
                     self.fail(what, e)
                     self._due[name] = time.monotonic() + max(every, 60)
-            if self.backups.due() and not (self.offline or self._needs_attention() or self.config["read_only"]):
+            self.backups.watch()
+            if self.backups.due() and self.in_hours() and not (self.offline or self._needs_attention() or self.config["read_only"]):
                 self.spawn(self.backups.run(), "Backup failed")
             if self.config["import_auto"] and not self.locked and not self.offline and self.harbor.sources() and time.time() >= self.next_import():
                 if not self.importing:
@@ -757,7 +905,7 @@ class Engine:
         await self.pull()
         if self.locked or self.frozen:  # the trash may hold the only good versions
             return
-        self._purged(self.manifest.expire(time.time() - self.config["trash_days"] * 86400))
+        self._purged(self.manifest.purge(retention.due(self.manifest, self.config["trash_days"])), self.config["restore_days"] * 86400)
         for key, f in self.manifest.local("flight", {}).items():
             if key not in self.transfers and f["at"] < time.time() - FLIGHT_KEPT:
                 self.discard(self._settle(key, keep=False))
@@ -780,9 +928,9 @@ class Engine:
         done = [q for q in ready if q[0] not in failed]
         self.manifest.set_local("discard", [q for q in self.manifest.local("discard", []) if q not in done])
 
-    def _purged(self, parts: list[dict]) -> None:
+    def _purged(self, parts: list[dict], keep: float = 0) -> None:
         """Another computer may have just stored a file that shares blocks with these, so wait until it could say so."""
-        self.discard(parts, delay=GRACE if self.manifest.shared_with_others() else 0)
+        self.discard(parts, delay=max(keep, GRACE if self.manifest.shared_with_others() else 0))
 
     async def empty_trash(self, node_id: str | None = None) -> None:
         self._purged(self.manifest.empty_trash(node_id))
@@ -799,7 +947,8 @@ class Engine:
         if self.config["read_only"]:
             raise Frozen("Read-only mode is on. Turn it off in Settings to change files.")
 
-    async def receive(self, path: str, source: AsyncIterator[bytes], total: int | None, mtime: float | None = None):
+    async def receive(self, path: str, source: AsyncIterator[bytes], total: int | None, mtime: float | None = None,
+                      level: int = 0, background: bool = False):
         """Store a file at `path`. It appears on the drive only once Telegram has all of it."""
         self._check_writable()
         if self.offline and total != 0:
@@ -820,7 +969,7 @@ class Engine:
         for old in [k for k, v in self.transfers.items() if v.path == path and v.state == "failed"]:
             del self.transfers[old]
         head = bytearray()
-        t = Transfer(path, "up", total)
+        t = Transfer(path, "up", total, level=level, background=background)
         self.transfers[t.id] = t
 
         def progress(n: int) -> None:
@@ -869,8 +1018,8 @@ class Engine:
 
     async def gate(self, t: Transfer) -> None:
         """Holds a transfer while it is paused or another one goes first."""
-        while t.paused or (self.paused and t.kind == "up") or (not t.first and any(
-                o.first and o.state == "active" and not o.paused and o.kind == t.kind for o in self.transfers.values())):
+        while t.paused or (self.paused and t.kind == "up") or (t.background and not self.in_hours()) or any(
+                o.level > t.level and o.state == "active" and not o.paused and o.kind == t.kind for o in self.transfers.values()):
             await asyncio.sleep(0.2)
 
     async def _paced(self, source: AsyncIterator[bytes], t: Transfer) -> AsyncIterator[bytes]:
@@ -887,8 +1036,24 @@ class Engine:
 
     def prefer(self, transfer_id: str, on: bool) -> None:
         for t in self.transfers.values():
-            t.first = on and t.id == transfer_id
+            if t.id == transfer_id or t.level > 0:
+                t.level = int(on and t.id == transfer_id)
         self.emit()
+
+    def prioritise(self, transfer_id: str, level: int) -> None:
+        if (t := self.transfers.get(transfer_id)) is None:
+            raise NotFound("That transfer already finished.")
+        t.level = min(1, max(-1, int(level)))
+        self.emit()
+
+    async def _sort(self) -> None:
+        if not self.frozen and not self.config["read_only"] and (n := sorter.run(self.manifest)):
+            self.log(f"{n} file(s) were sorted into their folders.")
+
+    async def _resume_copy(self) -> None:
+        """Continue saving files to a folder after a restart."""
+        if (job := self.manifest.local("saving")) and self.manifest.find(job["path"]):
+            self.save_copy(**job)
 
     def save_copy(self, path: str, folder: str) -> None:
         """Export files to an ordinary folder, in the background."""
@@ -898,10 +1063,12 @@ class Engine:
             raise ValueError("A copy is being saved already.")
         t = Transfer(path, "save", None)
         self.transfers[t.id] = t
+        self.manifest.set_local("saving", {"path": path, "folder": folder})
 
         async def run():
             try:
                 await self.history.export(path, folder, t)
+                self.manifest.set_local("saving", None)
             except Exception as e:
                 t.state, t.error = "failed", str(e) or type(e).__name__
                 raise
@@ -1006,7 +1173,7 @@ class Engine:
         purse = self.manifest.local("scrub", {"at": now, "left": daily / 24})
         left = min(purse["left"] + daily * (now - purse["at"]) / 86400, max(daily, 2 << 30))
         self.manifest.set_local("scrub", {"at": now, "left": left})
-        if not daily or self._needs_attention():
+        if not daily or self._needs_attention() or not self.in_hours():
             return
         users: dict[str, list] = {}
         parts: dict[str, dict] = {}
@@ -1067,6 +1234,8 @@ class Engine:
         elif t.task:
             t.state = "cancelled"
             t.task.cancel()
+            if t.kind == "save":
+                self.manifest.set_local("saving", None)
             self.spawn(self.drive.forget(t.path), "Could not drop the queued copy")
         self.emit()
 
@@ -1101,6 +1270,8 @@ class Engine:
             "import_time": lambda v: datetime.strptime(v, "%H:%M").strftime("%H:%M"),
             "lock_minutes": lambda v: min(1440, max(0, int(v))), "lock_with_screen": bool,
             "list_backups": lambda v: min(365, max(0, int(v))), "backup_minutes": lambda v: min(1440, max(1, int(v))),
+            "restore_days": lambda v: min(365, max(0, int(v))), "api_port": _port, "shortcuts": _shortcuts,
+            "hours_from": _hour, "hours_to": _hour,
             "part_mb": lambda v: min(1900, max(16, int(v))), "share_blocks": bool,
             "theme": lambda v: safe_name(str(v))[:20], "cache_dir": lambda v: _folder(v),
             "mount_dir": lambda v: str(Path(v).expanduser().absolute()) if v else None,
@@ -1117,7 +1288,7 @@ class Engine:
         if "cache_dir" in clean:
             await self.offline_files.move(self.config.cache_root / "offline")
             self.cache.clear()
-            self.cache = BlockCache(self.config.cache_root / "blocks", self.config["read_cache_mb"] << 20)
+            self.cache = BlockCache(self.config.cache_root / "blocks", self.config["read_cache_mb"] << 20, self._disk_key())
             if self.cargo:
                 self.cargo.cache = self.cache
         if "read_cache_mb" in clean:
@@ -1129,6 +1300,25 @@ class Engine:
         if remount:
             self.spawn(self.drive.mount(), "Could not mount the drive")
         self.emit()
+
+
+def _hour(v):
+    return datetime.strptime(v, "%H:%M").strftime("%H:%M") if v else ""
+
+
+def _port(v):
+    if (v := int(v)) and not 1024 <= v <= 65535:
+        raise ValueError("Use a port between 1024 and 65535, or 0 for any free one.")
+    return v
+
+
+def _shortcuts(v):
+    if not isinstance(v, dict) or not all(isinstance(k, str) and isinstance(x, str) and len(k) < 40 and len(x) < 30 for k, x in v.items()):
+        raise ValueError("Those shortcuts are not valid.")
+    used = [x for x in v.values() if x]
+    if len(used) != len(set(used)):
+        raise ValueError("Two actions cannot have the same shortcut.")
+    return v
 
 
 def _mark(part: dict) -> str:

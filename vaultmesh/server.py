@@ -11,7 +11,7 @@ from pathlib import Path
 import segno
 from aiohttp import WSMsgType, web
 
-from . import report, tools
+from . import access, report, retention, sorter, tools
 from .backup import usual_folders
 from .cargo import Locked
 from .carrier import Gone
@@ -78,6 +78,7 @@ class Server:
         app.router.add_get("/", self.index)
         app.router.add_get("/api/live", self.live)
         app.router.add_get("/api/list", self.list)
+        app.router.add_get("/api/state", self.state)
         app.router.add_get("/api/file", self.file)
         app.router.add_get("/api/versions", self.versions)
         app.router.add_get("/api/health", self.health)
@@ -128,6 +129,13 @@ class Server:
             return await handler(request)
         if request.headers.get("Origin", f"http://{request.host}") != f"http://{request.host}":
             return web.Response(status=403)
+        if "Authorization" in request.headers:
+            key = access.find(self.e.config["api_keys"], request.headers["Authorization"])
+            if key is None:
+                return web.json_response({"error": "That key is not valid."}, status=401)
+            if not access.allowed(key, request.method, request.path):
+                return web.json_response({"error": "That key does not allow this."}, status=403)
+            return await self._answer(request, handler)
         cookie = f"vaultmesh_{self.port}"
         ok = hmac.compare_digest(request.cookies.get(cookie, "").encode(), self.ticket.encode())
         if not ok:
@@ -138,6 +146,9 @@ class Server:
             return web.Response(status=401, text="Open VaultMesh from its window or tray icon.")
         if request.path not in ("/api/live", "/api/do/show", "/api/do/watched"):
             self.e.touched = time.monotonic()
+        return await self._answer(request, handler)
+
+    async def _answer(self, request, handler):
         try:
             res = await handler(request)
         except (ManifestError, Locked, Cancelled, Gone, ValueError, OSError) as e:
@@ -157,6 +168,11 @@ class Server:
 
     async def index(self, request):
         return web.FileResponse(WEB / "index.html")
+
+    async def state(self, request):
+        """The part of the state that other programs need; nothing about the account."""
+        s = self.e.state()
+        return web.json_response({k: s[k] for k in ("status", "offline", "stats", "transfers", "sync", "paused", "frozen", "drive")})
 
     async def live(self, request):
         ws = web.WebSocketResponse(heartbeat=30)
@@ -404,6 +420,12 @@ class Server:
     async def act_vault_recover(self, key, passphrase):
         await self.e.vault_recover(key, passphrase)
 
+    async def act_vault_rotate(self, passphrase):
+        await self.e.vault_rotate(passphrase)
+
+    async def act_rebuild(self):
+        return await self.e.rebuild()
+
     async def act_devices(self):
         self.e._need_ready()
         return {"rows": await self.e.carrier.devices()}
@@ -418,7 +440,33 @@ class Server:
         return {"name": self.e.history.save(always=True)}
 
     async def act_restore_list(self, name):
-        return self.e.history.restore(name)
+        return await self.e.history.restore(name)
+
+    async def act_folder_as_of(self, path, when):
+        return self.e.history.folder_as_of(path, float(when))
+
+    async def act_keep_rule(self, id=None, folder=None, days=30, version_days=30, versions=0, thin=False):
+        """Without a folder the rule is removed."""
+        self.e._check_writable()
+        self.m.share(f"keep:{id or secrets.token_hex(4)}", retention.clean(folder, days, version_days, versions, thin) if folder else None)
+
+    async def act_sort_rule(self, id=None, folder=None, to="", kind="", pattern=""):
+        self.e._check_writable()
+        self.m.share(f"sort:{id or secrets.token_hex(4)}", sorter.clean(folder, to, kind, pattern) if folder else None)
+        self.e._due["sort"] = 0
+
+    async def act_priority(self, id, level):
+        self.e.prioritise(id, level)
+
+    async def act_make_key(self, name, write=False):
+        key, row = access.make(name, write)
+        self.e.config.update(api_keys=[*self.e.config["api_keys"], row])
+        self.e.emit()
+        return {"key": key}
+
+    async def act_drop_key(self, id):
+        self.e.config.update(api_keys=[k for k in self.e.config["api_keys"] if k["id"] != id])
+        self.e.emit()
 
     async def act_save_copy(self, path, folder):
         self.e.save_copy(path, folder)

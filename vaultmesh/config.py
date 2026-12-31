@@ -8,9 +8,9 @@ from pathlib import Path
 
 from . import secrets
 
-SECRET = {"api_hash", "session", "master_key"}
+SECRET = {"api_hash", "session", "master_key", "disk_key"}
 DEFAULTS = {
-    "api_id": None, "api_hash": None, "session": None, "master_key": None,
+    "api_id": None, "api_hash": None, "session": None, "master_key": None, "disk_key": None,
     "device": None, "account": None, "hold": None,
     "seal_uploads": False, "folder_channels": False,
     "letter": "S", "label": "Personal Storage", "mount_dir": None, "auto_mount": True,
@@ -19,7 +19,8 @@ DEFAULTS = {
     "start_hidden": False, "theme": "harbor", "privacy": False, "read_only": False,
     "up_limit_kb": 0, "down_limit_kb": 0, "scrub_mb_day": 100,
     "lock_minutes": 0, "lock_with_screen": False, "list_backups": 30, "backups": [], "backup_minutes": 15,
-    "part_mb": 512, "share_blocks": True,
+    "part_mb": 512, "share_blocks": True, "hours_from": "", "hours_to": "",
+    "restore_days": 0, "api_keys": [], "api_port": 0, "shortcuts": {}, "provider": None,
 }
 
 
@@ -43,6 +44,9 @@ class Config:
         self._load()
         if not self._data["device"]:
             self._data["device"] = uuid.uuid4().hex[:8]
+            self.save()
+        if not self._data["disk_key"]:  # for what this program keeps on this computer: list, cache, kept files
+            self._data["disk_key"] = os.urandom(32).hex()
             self.save()
 
     def _load(self) -> None:

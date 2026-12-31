@@ -101,7 +101,7 @@ async def test_going_back_to_an_earlier_list(boat):
     m.move("/papers/a.txt", "/new/a.txt")
     m.remove("/papers/gone.txt")
     await e.empty_trash(next(n.id for n in m.trash() if n.name == "gone.txt"))
-    out = e.history.restore(name)
+    out = await e.history.restore(name)
     assert out["missing"] == ["gone.txt"]
     assert await read(e, "/docs/a.txt") == b"first" and await read(e, "/b.txt") == b"b"
     assert m.find("/papers") is None and m.find("/new") is None
@@ -111,11 +111,11 @@ async def test_going_back_to_an_earlier_list(boat):
     await other.pull()
     assert await read(other, "/docs/a.txt") == b"first" and other.manifest.find("/new") is None
     before = e.history.rows()[0]["name"]  # made by the restore itself
-    e.history.restore(before)
+    await e.history.restore(before)
     assert await read(e, "/new/a.txt") == b"second" and m.find("/b.txt") is None
     for bad in ("../config.json", "2020-01-01 000000.stow"):
         with pytest.raises(ValueError):
-            e.history.restore(bad)
+            await e.history.restore(bad)
 
 
 async def test_lists_are_sealed_daily_and_limited(boat, monkeypatch):
@@ -165,7 +165,7 @@ async def test_kept_files_open_when_telegram_is_unreachable(boat):
     off.pin(node, True)
     assert off.state(e.manifest.find("/trip/film.mkv"), e.manifest) == "waiting"
     await off.tend()
-    assert off.state(node, e.manifest) == "here" and off.held == len(data) and off.state(e.manifest.find("/other"), e.manifest) == ""
+    assert off.state(node, e.manifest) == "here" and len(data) <= off.held < len(data) + 200 and off.state(e.manifest.find("/other"), e.manifest) == ""
     e.cache.clear()
 
     async def down(*a):

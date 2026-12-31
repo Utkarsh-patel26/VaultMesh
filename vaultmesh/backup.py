@@ -13,12 +13,16 @@ import time
 import uuid
 from pathlib import Path
 
+import watchfiles
+
+from . import retention
 from .manifest import safe_name
 
 IGNORED = ["node_modules/", ".venv/", "venv/", "__pycache__/", ".tox/", ".gradle/", ".cache/", "$RECYCLE.BIN/",
            "System Volume Information/", "Thumbs.db", "desktop.ini", ".DS_Store", "~$*", "*.tmp", "*.partial", "*.crdownload"]
 RULES = ".driveignore"
 AT_ONCE = 3
+LEAST_PAUSE = 30             # seconds between two looks at a folder that changes all the time
 SETTLE = 5                   # seconds a file must have been left alone
 ONLINE_ONLY = 0x1000 | 0x40000 | 0x400000  # OneDrive placeholders: reading one would download it
 
@@ -106,7 +110,9 @@ class Backups:
     def __init__(self, engine):
         self.e, self.m = engine, engine.manifest
         self.running: dict | None = None
-        self._next = 0.0
+        self._next = self._ran = 0.0
+        self._watching: tuple = ()
+        self._watcher: asyncio.Task | None = None
 
     def rows(self) -> list[dict]:
         last = self.m.local("backups", {})
@@ -128,6 +134,7 @@ class Backups:
             to, i = f"{base} {i}", i + 1
         new = {"id": uuid.uuid4().hex[:8], "from": str(top), "to": to}
         self.e.config.update(backups=[*have, new])
+        self.m.share(f"keep:{new['id']}", retention.clean(to, 30, 365, 0, True))  # a history worth the name of backup
         self._next = 0
         self.e.emit()
         return new
@@ -139,9 +146,31 @@ class Backups:
     def due(self) -> bool:
         return bool(self.e.config["backups"]) and not self.running and time.monotonic() >= self._next
 
+    def watch(self) -> None:
+        """Keep listening to the folders, so a change is copied soon instead of at the next look."""
+        tops = tuple(b["from"] for b in self.e.config["backups"] if os.path.isdir(b["from"]))
+        if tops == self._watching and (not tops or self._watcher and not self._watcher.done()):
+            return
+        if self._watcher:
+            self._watcher.cancel()
+        self._watching = tops
+        self._watcher = self.e.spawn(self._listen(tops), "Could not watch the backed up folders") if tops else None
+
+    async def _listen(self, tops: tuple[str, ...]) -> None:
+        rules = Rules(IGNORED)
+
+        def matters(_, path: str) -> bool:
+            top = next((t for t in tops if os.path.normcase(path).startswith(os.path.normcase(t))), "")
+            segs = path[len(top):].replace("\\", "/").strip("/").split("/")
+            return not any(rules.skip("/".join(segs[:i + 1]), i < len(segs) - 1) for i in range(len(segs)))
+        async for _ in watchfiles.awatch(*tops, watch_filter=matters, debounce=2000, step=500, recursive=True,
+                                         ignore_permission_denied=True):
+            self._next = min(self._next, max(time.monotonic() + SETTLE + 1, self._ran + LEAST_PAUSE))
+
     async def run(self) -> None:
         if self.running or not self.e.config["backups"]:
             return
+        self._ran = time.monotonic()
         self._next = time.monotonic() + self.e.config["backup_minutes"] * 60
         self.running = {"name": "", "done": 0, "total": 0}
         try:
@@ -186,7 +215,7 @@ class Backups:
                     stop = str(e)
                     return
                 try:
-                    await self.e.receive(f"{b['to']}/{rel}", _content(full), size, mtime)
+                    await self.e.receive(f"{b['to']}/{rel}", _content(full), size, mtime, level=-1, background=True)
                 except Exception:  # noqa: BLE001 - open elsewhere, changed meanwhile, cancelled: next time
                     failed += 1
                 if self.running:

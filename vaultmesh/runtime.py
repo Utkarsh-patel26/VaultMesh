@@ -32,7 +32,7 @@ class Runtime:
     async def _start(self) -> None:
         self.engine = Engine(self.root, self.demo)
         self.server = Server(self.engine)
-        await self.server.start(self.want_port)
+        await self.server.start(self.want_port or self.engine.config["api_port"])
         self._note().write_text(json.dumps({"port": self.server.port, "ticket": self.server.ticket}), "utf-8")
         await self.engine.start()
 

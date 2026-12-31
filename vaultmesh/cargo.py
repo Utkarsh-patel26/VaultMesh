@@ -10,6 +10,9 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 from . import chunks, sealing
 from .carrier import MARK, Carrier
 from .sealing import BLOCK, PAYLOAD, Opener, Sealer, Tampered, b64, key_id, unb64
@@ -74,7 +77,8 @@ class BlockCache:
     """All recent blocks in memory; the first and last block of files on disk, where Explorer looks for
     icons, thumbnails and video indexes. Sealed blocks are cached sealed."""
 
-    def __init__(self, root: Path, limit: int):
+    def __init__(self, root: Path, limit: int, key: bytes | None = None):
+        self._box = AESGCM(key) if key else None
         self.root, self.limit = root, limit
         self._mem: OrderedDict[tuple, bytes] = OrderedDict()
         self._disk: OrderedDict[str, int] = OrderedDict()
@@ -100,7 +104,9 @@ class BlockCache:
         if name in self._disk:
             try:
                 data = (self.root / name[:2] / name).read_bytes()
-            except OSError:
+                if self._box:
+                    data = self._box.decrypt(data[:12], data[12:], name.encode())
+            except (OSError, InvalidTag):
                 self.bytes -= self._disk.pop(name)
                 return None
             self._disk.move_to_end(name)
@@ -122,6 +128,9 @@ class BlockCache:
             f = self.root / name[:2] / name
             f.parent.mkdir(parents=True, exist_ok=True)
             tmp = f.with_suffix(".tmp")
+            if self._box:
+                nonce = os.urandom(12)
+                data = nonce + self._box.encrypt(nonce, data, name.encode())
             tmp.write_bytes(data)
             tmp.replace(f)
         except OSError:  # a full disk must not break reading
@@ -144,8 +153,10 @@ class BlockCache:
 
 
 class Cargo:
-    def __init__(self, carrier: Carrier, cache: BlockCache, master: Callable[[], bytes | None]):
+    def __init__(self, carrier: Carrier, cache: BlockCache, master: Callable[[], bytes | None],
+                 keys: Callable[[str], bytes | None] | None = None):
         self.carrier, self.cache, self.master = carrier, cache, master
+        self.keys = keys or (lambda k: m if (m := master()) and key_id(m) == k else None)  # also earlier ones
         self._fetching: dict[tuple, asyncio.Task] = {}
         self._warming: set[asyncio.Task] = set()
         self.up, self.down = Throttle(), Throttle()
@@ -230,10 +241,11 @@ class Cargo:
                 for f in sealer.finish():
                     yield f
 
-            def note(msg=msg, end=end_, i=len(sent) + 1) -> str:
+            def note(msg=msg, end=end_) -> str:
                 if master:
                     about = {"s": msg["s"], "w": f"{msg['w']:012}", "r": int(end["recipe"]), "u": msg["u"]}
-                    return f"{sealing.seal_note(master, json.dumps(about).encode())} {MARK}"
+                    return f"s:{sealing.seal_note(master, json.dumps(about).encode())} {MARK}"
+                i = len(sent) + 1
                 return f"{path[-700:]}\npart {i}{f'/{i}' if nxt is None else ''}{' list' if end["recipe"] else ''}, {msg['w']} bytes, {mtime:.0f} {MARK}"
 
             name = os.urandom(8).hex() + ".bin" if master else path.rsplit("/", 1)[-1] + (f".{len(sent) + 1:03}" if sent else "")
@@ -281,8 +293,7 @@ class Cargo:
     def _opener(self, part: dict) -> Opener | None:
         if "s" not in part:
             return None
-        master = self.master()
-        if master is None or key_id(master) != part["k"]:
+        if (master := self.keys(part["k"])) is None:
             raise Locked("This file is sealed. Unlock the vault to open it.")
         return Opener(master, unb64(part["s"]), chunks.whole(part))
 
