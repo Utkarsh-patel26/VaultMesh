@@ -948,5 +948,7 @@
   "Go back to version {0}?": "संस्करण {0} पर लौटें?",
   "The program restarts. Your files and settings stay as they are. An older version may not know settings made since.": "प्रोग्राम फिर शुरू होगा। आपकी फ़ाइलें और सेटिंग वैसी ही रहेंगी। पुराना संस्करण बाद में जोड़ी गई सेटिंग शायद न पहचाने।",
   "Fetch new versions and install them when I quit": "नए संस्करण लाएँ और बंद करने पर लगाएँ",
-  "Looks once a day.": "दिन में एक बार देखता है।"
+  "Looks once a day.": "दिन में एक बार देखता है।",
+  "Show marks on icons in File Explorer": "File Explorer के आइकन पर निशान दिखाएँ",
+  "For files kept here, being sent and in conflict. Windows asks for permission, and shows them after you sign in again.": "यहाँ रखी, भेजी जा रही और टकराव वाली फ़ाइलों के लिए। Windows अनुमति माँगेगा, और दोबारा साइन इन करने पर निशान दिखेंगे।"
 }

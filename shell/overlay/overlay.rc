@@ -1,0 +1,16 @@
+#include <winver.h>
+1 ICON "icons/conflict.ico"
+2 ICON "icons/sending.ico"
+3 ICON "icons/kept.ico"
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILETYPE VFT_DLL
+{
+  BLOCK "StringFileInfo" { BLOCK "040904b0" {
+    VALUE "FileDescription", "VaultMesh icons for File Explorer"
+    VALUE "ProductName", "VaultMesh"
+    VALUE "FileVersion", "1.0"
+  } }
+  BLOCK "VarFileInfo" { VALUE "Translation", 0x409, 1200 }
+}

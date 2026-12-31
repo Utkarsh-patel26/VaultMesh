@@ -951,6 +951,9 @@ class Server:
     async def act_show(self):
         self.on_show()
 
+    async def act_icons(self, on):
+        await self.e.icons.switch(bool(on))
+
     async def act_update_look(self, get=False):
         return {"newer": await self.e.updates.look(bool(get))}
 

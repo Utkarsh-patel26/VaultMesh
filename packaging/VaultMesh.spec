@@ -10,11 +10,14 @@ languages = here.parent / "vaultmesh" / "web" / "languages"
 if languages.is_dir() and not (web / "languages").is_dir():
     assets.append((str(languages), "vaultmesh/web/languages"))
 
+icons = here.parent / "shell/overlay/build/VaultMeshIcons.dll"
+
 analysis = Analysis(
     [str(here / "launch.py")],
     pathex=[str(root)],
     binaries=[],
     datas=assets,
+    binaries=[(str(icons), ".")] if icons.is_file() else [],
     hiddenimports=["av", "pypdf", "webview", "pystray", "cryptg", "watchfiles", "apsw"],
     excludes=["pytest", "tkinter"],
 )

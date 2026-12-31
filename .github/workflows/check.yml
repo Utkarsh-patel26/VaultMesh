@@ -63,6 +63,23 @@ jobs:
       - if: always()
         run: docker logs real; docker logs demo 2>&1 | tail -30
 
+  icons:  # the Explorer extension: built, registered, drawn with, removed
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      - run: shell\overlay\build.cmd
+        shell: cmd
+      - run: shell\overlay\build.cmd trial
+        shell: cmd
+      - run: uv run pytest -q tests/test_icons.py
+      - run: uv run python scripts/check_icons.py yes-change-this-computer
+      - uses: actions/upload-artifact@v4
+        with: { name: icons, path: shell/overlay/build/VaultMeshIcons.dll, retention-days: 3 }
+
   storage:  # real S3 and SFTP servers instead of Telegram
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest

@@ -948,5 +948,7 @@
   "Go back to version {0}?": "Go back to version {0}?",
   "The program restarts. Your files and settings stay as they are. An older version may not know settings made since.": "The program restarts. Your files and settings stay as they are. An older version may not know settings made since.",
   "Fetch new versions and install them when I quit": "Fetch new versions and install them when I quit",
-  "Looks once a day.": "Looks once a day."
+  "Looks once a day.": "Looks once a day.",
+  "Show marks on icons in File Explorer": "Show marks on icons in File Explorer",
+  "For files kept here, being sent and in conflict. Windows asks for permission, and shows them after you sign in again.": "For files kept here, being sent and in conflict. Windows asks for permission, and shows them after you sign in again."
 }

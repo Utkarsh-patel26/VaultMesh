@@ -643,7 +643,7 @@ const files = () => S.drive.windows ? "File Explorer" : navigator.platform.start
 
 function driveTile() {
   const d = S.drive, s = S.settings;
-  return region("drive", [d, s.write_mode, s.letter, s.label, s.auto_mount, s.start_hidden, s.send_menu, auto], () => {
+  return region("drive", [d, s.write_mode, s.letter, s.label, s.auto_mount, s.start_hidden, s.send_menu, auto, S.icons], () => {
     const label = h("input", { value: s.label, maxLength: 32, onchange: (e) => set({ label: e.target.value }) });
     return h("section.tile", h("div.pad", h("h1", d.mounted ? `Mounted at ${d.mounted}` : "Drive"),
       h("p.dim", `Shows your files in ${files()}, so any program can use them.`),
@@ -665,6 +665,7 @@ function driveTile() {
         }, "plain"))],
       check("Mount when VaultMesh starts", null, s.auto_mount, (on) => set({ auto_mount: on })),
       !navigator.platform.startsWith("Mac") && check(`Add "Send to VaultMesh" to the right-click menu`, `For files in ${files()}. They go to the top folder of the drive.`, s.send_menu, (on) => set({ send_menu: on })),
+      S.icons.can && check("Show marks on icons in File Explorer", "For files kept here, being sent and in conflict. Windows asks for permission, and shows them after you sign in again.", S.icons.on, async (on) => { await act("icons", { on }); draw(); }),
       check(d.windows ? "Start with Windows" : "Start when I sign in", d.windows ? "Opens quietly in the tray." : "Opens quietly in the background.", auto, async (on) => { const r = await act("autostart", { on }); if (r) auto = r.on; draw(); })));
   });
 }
