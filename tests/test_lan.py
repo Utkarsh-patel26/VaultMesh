@@ -141,6 +141,12 @@ async def test_the_door_for_a_phone(boat, monkeypatch):
         async with aiohttp.ClientSession(headers=head) as c:
             async with c.get(base + "/list?path=/", ssl=pinned) as r:
                 assert [x["name"] for x in (await r.json())["rows"]] == ["a.txt"]
+            for locked, read_only in ((False, True), (True, False), (False, False)):  # the app shows both
+                e.locked = locked
+                e.config.update(read_only=read_only)
+                async with c.get(base + "/state", ssl=pinned) as r:
+                    said = await r.json()
+                    assert (said["locked"], said["read_only"]) == (locked, read_only) and "settings" not in said
             async with c.put(base + "/file?path=/Phone/Camera/1.jpg", data=b"jpg", ssl=pinned) as r:
                 assert r.status == 200
             async with c.get(base + "/file?path=/a.txt", headers={"Range": "bytes=1-2"}, ssl=pinned) as r:

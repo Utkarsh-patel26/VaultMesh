@@ -188,6 +188,17 @@ If a file changed on both sides, both versions are shown and you choose. Removed
 In Settings, on every computer: *Work with my other computers on this network*. Then they fetch files from each other when one has them offline, and you
 can send text and files directly. *Watch together* in a film lets another computer join; it follows play, pause and position.
 
+### Your Android phone
+
+The app is in `mobile/android/`; its README says how to build and install it. In Settings, *Near you*: switch on *Let my phone connect on this
+network*, choose *Connect a phone* and scan the code. The phone then shows your files, plays films, and takes files from the share menu of other apps.
+It reaches the computer only on the same network, while VaultMesh runs.
+
+*Camera backup*, behind the gear in the app, copies new photos and videos into `/Phone/<model>/Camera/`, by default on Wi-Fi while charging. Allow
+access to all photos, otherwise only the ones you pick are copied. Nothing is deleted on the phone.
+
+If you lose the phone, choose *Remove* next to it under *Near you*. Its key stops working at once.
+
 ## Several storages
 
 In Settings, *Storages*: add a disk, a network folder or a cloud set up in rclone next to Telegram. New files of a folder can go there, everything can be

@@ -209,7 +209,8 @@ class Server:
     async def state(self, request):
         """The part of the state that other programs need; nothing about the account."""
         s = self.e.state()
-        return web.json_response({k: s[k] for k in ("status", "offline", "stats", "transfers", "sync", "paused", "frozen", "drive")})
+        return web.json_response({k: s[k] for k in ("status", "offline", "stats", "transfers", "sync", "paused", "frozen", "drive")}
+                                 | {"locked": s["vault"]["locked"], "read_only": s["settings"]["read_only"]})
 
     async def metrics(self, request):
         values = self.m.stats() | {"cache_bytes": self.e.cache.bytes, "transfers": len(self.e.transfers)}
