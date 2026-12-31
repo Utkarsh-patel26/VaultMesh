@@ -112,14 +112,14 @@ export function player(r, url, S, big = false, ended = null) {
     film && document.pictureInPictureEnabled && button("Small window", () => v.requestPictureInPicture().catch((e) => toast(e.message, true))));
   extra.append(button("Play on a TV", () => castTo(r)));
   const facts = h("p.dim"), box = h("div.player", v, extra, big && facts);
-  const note = () => { if (v.duration > 300 && v.currentTime > 5) call("watched", { path: r.path, at: v.currentTime > v.duration * 0.95 ? 0 : v.currentTime, share: true }).catch(() => {}); };
+  const note = () => { const all = v.whole || v.duration, now = where(v); if (all > 300 && now > 5) call("watched", { path: r.path, at: now > all * 0.95 ? 0 : now, share: true }).catch(() => {}); };
   v.onpause = note;
   v.onended = ended;
   const gone = new MutationObserver(() => { if (!box.isConnected) { gone.disconnect(); if (!v.paused) note(); v.pause(); } });
   gone.observe(document.body, { childList: true, subtree: true });
-  if (film) subtitles(r, v, extra);
+  if (film) { subtitles(r, v, extra); sounds(r, v, extra); moments(r, v, box, extra); }
   fetch(`/api/watch?path=${encodeURIComponent(r.path)}`).then((x) => x.json()).then(({ at }) => {
-    if (at > 0) extra.append(button(`Continue at ${clock(at)}`, () => { v.currentTime = at; return v.play(); }, "main"));
+    if (at > 0) extra.append(button(`Continue at ${clock(at)}`, () => { jump(v, at); return v.play(); }, "main"));
   }).catch(() => {});
   if (big && film) describe(r, v, facts);
   v.onerror = () => {
@@ -129,10 +129,57 @@ export function player(r, url, S, big = false, ended = null) {
   return box;
 }
 
+// With another sound track the film arrives as a stream that begins at `v.base`, so places in it are counted from there.
+const where = (v) => (v.base || 0) + v.currentTime;
+export function jump(v, to) {
+  if (!v.stream) { v.currentTime = to; return; }
+  const on = !v.paused, base = v.base || 0, ready = [...Array(v.buffered.length).keys()].some((i) => to - base >= v.buffered.start(i) && to - base <= v.buffered.end(i));
+  if (ready) { v.currentTime = to - base; return; }
+  v.base = to;
+  v.src = `${v.stream}&from=${to}`;
+  if (on) v.play().catch(() => {});
+}
+
+const SILENT = new Set(["ac3", "eac3", "dca", "dts", "truehd", "mlp"]);
+function sounds(r, v, extra) {
+  const path = encodeURIComponent(r.path), url = v.src;
+  fetch(`/api/film?path=${path}`).then((x) => (x.ok ? x.json() : null)).then((film) => {
+    if (!film?.audio.length || (film.audio.length < 2 && !SILENT.has(film.audio[0].codec))) return;
+    const choose = (i) => {
+      const at = where(v), on = !v.paused, speed = v.playbackRate, plain = film.quick && +i === film.audio[0].index && !SILENT.has(film.audio[0].codec);
+      v.whole = film.seconds;
+      v.stream = plain ? "" : `/api/sound?path=${path}&track=${i}`;
+      v.base = plain ? 0 : at;
+      v.src = plain ? url : `${v.stream}&from=${at}`;
+      v.addEventListener("loadedmetadata", () => { v.playbackRate = speed; if (plain) v.currentTime = at; if (on) v.play().catch(() => {}); }, { once: true });
+      [...v.querySelectorAll("track")].forEach((t) => t.remove());
+      if (!plain) [...extra.querySelectorAll(".subs")].forEach((x) => { x.hidden = true; });
+    };
+    if (SILENT.has(film.audio[0].codec)) choose(film.audio[0].index);
+    if (film.audio.length > 1) extra.append(h("label.field", h("span", "Sound"), select(film.audio.map((a) => [a.index, a.label]), film.audio[0].index, choose)));
+  }).catch(() => {});
+}
+
+/** Pictures along the film. Made when asked for, because each place in the film has to be read. */
+function moments(r, v, box, extra) {
+  const path = encodeURIComponent(r.path), get = async (make) => { const x = await fetch(`/api/frames?path=${path}${make ? "&make" : ""}`); return x.ok ? (await x.json()).rows : []; };
+  const show = (rows) => v.after(h("div.moments", rows.map((m) => h("button.plain", { title: clock(m.at), "aria-label": `Go to ${clock(m.at)}`, onclick: () => jump(v, m.at) }, h("img", { src: `data:image/jpeg;base64,${m.jpeg}`, alt: "" }), h("small", clock(m.at))))));
+  get(false).then((rows) => {
+    if (rows.length) return show(rows);
+    const b = button("Pictures of the film", async () => {
+      b.disabled = true;
+      const made = await get(true);
+      b.remove();
+      if (made.length) show(made); else toast("No pictures could be taken from this film.", true);
+    });
+    extra.append(b);
+  }).catch(() => {});
+}
+
 function subtitles(r, v, extra) {
   const path = encodeURIComponent(r.path);
   const pick = h("select", { onchange: (e) => { [...v.textTracks].forEach((t) => { t.mode = t.id === e.target.value ? "showing" : "disabled"; }); } }, h("option", { value: "" }, "Off"));
-  const field = h("label.field", h("span", "Subtitles"), pick), get = h("span");
+  const field = h("label.field.subs", h("span", "Subtitles"), pick), get = h("span");
   const add = (id, label, src, on) => {
     v.append(h("track", { id, kind: "subtitles", label, src, default: on }));
     pick.append(h("option", { value: id, selected: on }, label));
@@ -172,7 +219,7 @@ async function describe(r, v, facts) {
   const type = { h264: 'video/mp4; codecs="avc1.640028"', hevc: 'video/mp4; codecs="hvc1.1.6.L120.90"', av1: 'video/mp4; codecs="av01.0.08M.08"', vp9: 'video/webm; codecs="vp09.00.40.08"', vp8: 'video/webm; codecs="vp8"' }[pic.codec];
   const can = type && await navigator.mediaCapabilities?.decodingInfo({ type: "file", video: { contentType: type, width: pic.width, height: pic.height, bitrate: 8e6, framerate: 30 } }).catch(() => null);
   facts.textContent = [`${pic.width} x ${pic.height}, ${pic.codec}.`, can && (can.supported ? (can.powerEfficient ? "Decoded by the graphics hardware." : "Decoded by the processor.") : "This window cannot decode it; use another player."),
-    audio.length > 1 && `${audio.length} audio tracks (${audio.map((a) => a.label).join(", ")}). The first one plays here; another player lets you choose.`].filter(Boolean).join(" ");
+    audio.length > 1 && `${audio.length} audio tracks (${audio.map((a) => a.label).join(", ")}). Choose one under Sound.`].filter(Boolean).join(" ");
 }
 
 /** One file over everything, with its neighbours of the same kind next to it. */

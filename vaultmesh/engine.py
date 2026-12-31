@@ -1,11 +1,14 @@
 """Ties it together: account, manifest exchange, transfers, background chores."""
 
 import asyncio
+import base64
 import gzip
 import hashlib
 import json
 import logging
+import re
 import shutil
+import threading
 import time
 import traceback
 import uuid
@@ -18,7 +21,19 @@ from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from . import chunks, media, power, providers, rebuild, retention, sealing, shellmenu, sorter
+from . import (
+    chunks,
+    foresight,
+    frames,
+    media,
+    power,
+    providers,
+    rebuild,
+    retention,
+    sealing,
+    shellmenu,
+    sorter,
+)
 from .backup import Backups
 from .cargo import NO_INTERNET, BlockCache, Cargo, Locked
 from .carrier import MARK, SNAPSHOT, Gone, SignedOut
@@ -57,6 +72,9 @@ READ_EVERY = 60
 POWER_EVERY = 240
 FLIGHT_KEPT = 86400          # what arrived of an upload that broke off
 GRACE = 900                  # how long other computers have to say that they use a message too
+
+
+FORESEEN = 2 << 20  # bytes fetched of a file that is probably opened next
 
 
 @dataclass
@@ -102,6 +120,7 @@ class Engine:
         self.notices = Notices(self)
         self.caster = Caster(self)
         self.power: dict = {}
+        self._foreseeing: asyncio.Task | None = None
         self.shelf = media.Shelf(self.config.cache_root / "shelf", self._disk_key())
         self.backups = Backups(self)
         self.syncs = Syncs(self)
@@ -225,7 +244,7 @@ class Engine:
                                            "import_minutes", "import_time", "start_hidden", "theme", "privacy", "read_only", "up_limit_kb",
                                            "down_limit_kb", "scrub_mb_day", "lock_minutes", "lock_with_screen",
                                            "list_backups", "backup_minutes", "part_mb", "share_blocks", "hours_from", "hours_to", "restore_days", "api_port", "shortcuts",
-                                           "read_files", "pause_metered", "pause_battery", "send_menu")}
+                                           "read_files", "pause_metered", "pause_battery", "send_menu", "foresee")}
             | {"cache_dir": str(c.cache_root), "data_dir": str(c.root), "api_id": c["api_id"]},
             "cache_bytes": self.cache.bytes, "log": list(self.lines)[-150:],
         }
@@ -1353,13 +1372,75 @@ class Engine:
         """Streams inside a film, and which of its subtitles are ready."""
         if not media.available():
             return {"subtitles": [], "audio": [], "video": [], "quick": False}
-        name = "tracks:" + self._seen(node)
+        name = "tracks2:" + self._seen(node)
         if (about := self.shelf.get(name)) is None:
             about = await asyncio.to_thread(media.tracks, StoredFile(self, node, asyncio.get_running_loop(), 256 << 10))
             self.shelf.put(name, about)
         for s in about["subtitles"]:
             s["ready"] = self.shelf.get(f"subs:{self._seen(node)}:{s['index']}") is not None
         return about
+
+    async def film_pictures(self, node, many: int = 24) -> list[dict]:
+        """Small pictures spread over a film, made once."""
+        name = f"strip:{self._seen(node)}"
+        if (have := self.shelf.get(name)) is None:
+            seconds = (await self.film(node)).get("seconds", 0)
+            if not seconds:
+                return []
+            times = [round(seconds * (i + 0.5) / many, 2) for i in range(many)]
+            shots = await asyncio.to_thread(frames.pictures, StoredFile(self, node, asyncio.get_running_loop(), 512 << 10), times, 200)
+            have = [{"at": t, "jpeg": base64.b64encode(p).decode()} for t, p in zip(times, shots, strict=True) if p]
+            self.shelf.put(name, have)
+        return have
+
+    async def film_with_sound(self, node, track: int, start: float) -> AsyncIterator[bytes]:
+        """The film with another sound track, or with one a browser cannot play converted, as a stream from `start`."""
+        loop, queue, stopped = asyncio.get_running_loop(), asyncio.Queue(16), threading.Event()
+
+        class Sink:
+            def write(self, data) -> int:
+                if stopped.is_set():
+                    raise InterruptedError
+                asyncio.run_coroutine_threadsafe(queue.put(bytes(data)), loop).result(600)
+                return len(data)
+
+        async def work() -> None:
+            try:
+                await asyncio.to_thread(frames.remux, StoredFile(self, node, loop, 4 << 20), Sink(), track, start)
+                await queue.put(None)
+            except Exception as e:  # noqa: BLE001
+                if not stopped.is_set():
+                    await queue.put(e)
+        job = asyncio.create_task(work())
+        try:
+            while (item := await queue.get()) is not None:
+                if isinstance(item, Exception):
+                    raise OSError(f"The film could not be read: {item}") from item
+                yield item
+        finally:
+            stopped.set()
+            while not job.done():  # the thread may be waiting for room
+                while not queue.empty():
+                    queue.get_nowait()
+                await asyncio.sleep(0.05)
+
+    def note_opened(self, node) -> None:
+        """Somebody opened a file. The start of what probably comes next is fetched, so it opens at once."""
+        log = [*self.manifest.local("opened", []), [node.id, node.parent, time.time()]][-600:]
+        self.manifest.set_local("opened", log)
+        if not self.config["foresee"] or self.waits() or self.offline or (self._foreseeing and not self._foreseeing.done()):
+            return
+        near = [n.id for n in sorted(self.manifest.children(node.parent), key=lambda n: natural(n.name)) if not n.is_dir]
+        at = near.index(node.id) if node.id in near else 0
+        guesses = foresight.predict(log, near[max(0, at - 40):at + 40], limit=3)
+
+        async def fetch() -> None:
+            await asyncio.sleep(1)  # what was opened goes first
+            for g in guesses:
+                n = self.manifest.by_id(g["id"])
+                if g["confidence"] >= 0.4 and n and not n.dead and n.parts and not self.locked:
+                    self.cargo.warm(n.parts, 0, min(n.size, FORESEEN))
+        self._foreseeing = self.spawn(fetch(), "Could not fetch ahead")
 
     async def film_subtitles(self, node) -> None:
         """Take every text subtitle out of a film, once."""
@@ -1434,7 +1515,7 @@ class Engine:
 
     async def configure(self, values: dict) -> None:
         checks = {
-            "folder_channels": bool, "read_files": bool, "pause_metered": bool, "pause_battery": lambda v: min(100, max(0, int(v))), "send_menu": bool, "auto_mount": bool, "import_auto": bool, "start_hidden": bool, "privacy": bool,
+            "folder_channels": bool, "read_files": bool, "pause_metered": bool, "pause_battery": lambda v: min(100, max(0, int(v))), "send_menu": bool, "foresee": bool, "auto_mount": bool, "import_auto": bool, "start_hidden": bool, "privacy": bool,
             "read_only": bool, "up_limit_kb": lambda v: min(1 << 20, max(0, int(v))),
             "down_limit_kb": lambda v: min(1 << 20, max(0, int(v))), "scrub_mb_day": lambda v: min(102400, max(0, int(v))),
             "label": lambda v: safe_name(str(v), "Personal Storage")[:32],
@@ -1483,6 +1564,11 @@ class Engine:
         if remount:
             self.spawn(self.drive.mount(), "Could not mount the drive")
         self.emit()
+
+
+def natural(name: str) -> list:
+    """2 comes before 10."""
+    return [(0, int(x), "") if x.isdigit() else (1, 0, x) for x in re.split(r"(\d+)", name.casefold()) if x]
 
 
 def _hour(v):

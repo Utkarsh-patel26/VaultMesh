@@ -137,3 +137,47 @@ async def test_storage_through_the_real_rclone(tmp_path, monkeypatch):
     assert proc.returncode is not None
     with pytest.raises(ValueError):
         await providers.make(tmp_path, "rclone", {"remote": "--config=x"})
+
+
+@pytest.mark.skipif(not FFMPEG or not media.available(), reason="needs ffmpeg and PyAV")
+async def test_another_sound_track_from_the_middle(boat, tmp_path):
+    import av
+    film = tmp_path / "film.mkv"
+    await asyncio.to_thread(subprocess.run, [FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=d=20:s=320x180:r=24", "-f", "lavfi", "-i", "sine=440:d=20", "-f", "lavfi", "-i", "sine=880:d=20",
+                                             "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-c:a:0", "ac3", "-c:a:1", "aac", str(film)], check=True)
+    e = await boat()
+    n = await put(e, "/film.mkv", film.read_bytes())
+    for track, codec in ((1, "aac"), (2, "aac")):
+        out = b"".join([c async for c in e.film_with_sound(n, track, 10.4)])
+        with av.open(io.BytesIO(out)) as c:
+            pictures = [float(p.pts * p.time_base) for p in c.demux(c.streams.video[0]) if p.size]
+            assert min(pictures) < 0.2 and 9 < max(pictures) < 11
+        with av.open(io.BytesIO(out)) as c:
+            assert c.streams.audio[0].codec_context.name == codec
+            sound = [f for f in c.decode(c.streams.audio[0])]
+            assert 9 < sum(f.samples / f.sample_rate for f in sound) < 11 and abs(sound[0].to_ndarray()).max() > 0
+    source = e.film_with_sound(n, 1, 0)
+    await anext(source)
+    await source.aclose()  # a player that goes away ends the work
+    with pytest.raises(OSError):
+        async for _ in e.film_with_sound(n, 0, 0):
+            pass
+    assert len(await e.film_pictures(n)) == 24
+    real, e.cargo.fetch = e.cargo.fetch, None
+    assert len(await e.film_pictures(n)) == 24  # kept
+    e.cargo.fetch = real
+
+
+async def test_the_next_episode_is_fetched_ahead(boat):
+    e = await boat()
+    nodes = {i: await put(e, f"/Show/Episode {i}.mkv", bytes([i]) * 700_000) for i in range(1, 13)}
+    asked = []
+    e.cargo.warm = lambda parts, a, b: asked.append(parts[0]["m"])
+    for i in (8, 9, 10):
+        e.note_opened(nodes[i])
+        await until(lambda: e._foreseeing.done())
+    assert nodes[11].parts[0]["m"] in asked  # not 100, not 1: numbers count as numbers
+    asked.clear()
+    e.config.update(foresee=False)
+    e.note_opened(nodes[11])
+    assert e._foreseeing.done() and not asked

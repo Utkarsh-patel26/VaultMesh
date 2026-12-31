@@ -50,7 +50,7 @@ def test_histories():
                         t[q] = v
         required = {v for t in (a, b) for p, v in t.items() if base.get(p) != v}
         required.update(v for p, v in a.items() if b.get(p) == v)
-        if any(2 * len(base.keys() - t.keys()) > len(base) for t in (a, b)):
+        if any(2 * len(base.keys() - t.keys()) > len(base) > 10 or not base.keys() & t.keys() and len(base) > 1 for t in (a, b)):
             with pytest.raises(Stopped):
                 plan(base, a, b)
             continue

@@ -5,6 +5,7 @@ import { $, KIND, act, ask, button, call, check, chip, count, ext, fileUrl, h, j
 import { stage, viewOf } from "./viewer.js";
 import { listsTile as playlistsTile, loadLibrary, photosTile, readTile, relatedList, renameMany, savedTile, tagLine } from "./library.js";
 import { bindings, combo, help, keepTile, programsTile, rebuildTile, shortcutsTile, sortTile, storageTile } from "./rules.js";
+import { syncTile } from "./sync.js";
 import { rescueTile, storageForm, storesTile } from "./stores.js";
 
 // ---------------------------------------------------------------- state
@@ -53,7 +54,7 @@ function draw() {
     sources: () => [folderTile(), importTile(), sortTile(S, region)],
     library: () => [photosTile(LIB, region), savedTile(LIB, region), playlistsTile(LIB, region), readTile(LIB, region)],
     settings: () => [driveTile(), copyTile(), storesTile(S, region, draw), storageTile(S, region), vaultTile(), themeTile(), shortcutsTile(S, region), programsTile(S, region), accountTile()], log: () => [logTile()], health: () => [trafficTile(), integrityTile(), spaceTile(), duplicatesTile(), biggestTile()],
-    safety: () => [backupTile(), keepTile(S, region), listsTile(), rebuildTile(S, region), saveTile(), lockTile(), devicesTile(), accessTile(), rescueTile(S, region, { go })],
+    safety: () => [backupTile(), syncTile(S, region), keepTile(S, region), listsTile(), rebuildTile(S, region), saveTile(), lockTile(), devicesTile(), accessTile(), rescueTile(S, region, { go })],
   }[mode]();
   if (layout !== mode) {
     layout = mode;
@@ -667,6 +668,7 @@ function copyTile() {
       h("label.field", h("span", "Keep trash for, days"), h("input", { type: "number", min: 0, max: 365, value: s.trash_days, onchange: (e) => set({ trash_days: +e.target.value }) }))),
     h("div.row", h("label.field", h("span", "Upload limit"), select(LIMITS, s.up_limit_kb, (v) => set({ up_limit_kb: +v }))),
       h("label.field", h("span", "Download limit"), select(LIMITS, s.down_limit_kb, (v) => set({ down_limit_kb: +v })))),
+    check("Fetch what probably comes next", "The start of the next episode or photo, so it opens at once. Up to 6 MB for a file you open.", s.foresee, (on) => set({ foresee: on })),
     check("Read-only", "Nothing can be changed or deleted, from here or from the drive.", s.read_only, (on) => set({ read_only: on })),
     h("p.dim", `The preview cache holds ${size(S.cache_bytes)} in ${s.cache_dir}`),
     h("div.row", button("Move cache", async () => {

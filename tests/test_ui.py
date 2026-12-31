@@ -4,6 +4,8 @@ import asyncio
 import io
 import os
 import random
+import shutil
+import subprocess
 
 import pytest
 from conftest import stream, until
@@ -520,3 +522,52 @@ async def test_storages(page, tmp_path):
     await shot(page, "rescue")
     await page.click("text=Choose the storage")
     await page.wait_for_selector("dialog >> text=Passphrase of the vault")
+
+
+async def test_sync_and_conflicts(page, tmp_path, monkeypatch):
+    monkeypatch.setattr("vaultmesh.sync.SETTLE", 0)
+    e, top = page.engine, tmp_path / "Lectures here"
+    top.mkdir()
+    (top / "plan.txt").write_bytes(b"mine")
+    await e.receive("/Lectures/plan.txt", stream(b"drive's"), 7)
+    e._due["sync"] = float("inf")
+    pair = e.syncs.add(str(top), "/Lectures")
+    os.utime(top / "plan.txt", (1, 1))
+    await e.syncs.run(pair["id"])
+    await page.keyboard.press("7")
+    await page.wait_for_selector("text=Changed on both sides: 1 file")
+    await shot(page, "sync")
+    await page.click(".side >> nth=1 >> text=Keep this one")
+    await page.wait_for_selector(".clash", state="detached")
+    await e.syncs.run(pair["id"])
+    assert (top / "plan.txt").read_bytes() == b"drive's" and len(list(top.glob("plan*"))) == 1
+    await page.click("section:has(h1:text('Sync folders')) >> text=Folders")
+    await page.wait_for_selector("text=There are no folders in it yet.")
+
+
+async def test_a_film_with_sound_browsers_do_not_play(page, tmp_path):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("needs ffmpeg")
+    film = tmp_path / "f.mkv"
+    await asyncio.to_thread(subprocess.run, [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=d=40:s=640x360:r=24", "-f", "lavfi", "-i", "sine=440:d=40", "-f", "lavfi", "-i", "sine=880:d=40",
+                                             "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-c:a:0", "ac3", "-c:a:1", "aac",
+                                             "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=hin", str(film)], check=True)
+    data = film.read_bytes()
+    await page.engine.receive("/Lectures/week 0.mkv", stream(data), len(data))
+    await page.dblclick(".item >> text=Lectures")
+    await page.click(".item >> text=week 0.mkv")
+    await holds(page, "document.querySelector('video')?.src.includes('/api/sound')")  # AC3 is converted without asking
+    await holds(page, "document.querySelector('video').readyState >= 2")
+    await page.evaluate("document.querySelector('video').muted = true")
+    await page.click("text=Pictures of the film")
+    await page.wait_for_selector(".moments img")
+    assert await page.locator(".moments img").count() == 24
+    await page.click(".moments button >> nth=18")
+    await holds(page, "document.querySelector('video').base > 25 && document.querySelector('video').readyState >= 2")
+    await page.evaluate("document.querySelector('video').play()")
+    await holds(page, "document.querySelector('video').currentTime > 0.5")
+    assert await page.evaluate("document.querySelector('video').webkitAudioDecodedByteCount") > 0
+    await page.select_option("label:has-text('Sound') select", label="Hindi")
+    await holds(page, "document.querySelector('video').src.includes('track=2') && document.querySelector('video').readyState >= 2")
+    await shot(page, "film")

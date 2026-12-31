@@ -35,7 +35,7 @@ def tracks(file) -> dict:
         return {"video": [about(s) | {"width": s.codec_context.width, "height": s.codec_context.height} for s in c.streams.video],
                 "audio": [about(s) for s in c.streams.audio],
                 "subtitles": [a | {"text": a["codec"] in TEXT} for s in c.streams.subtitles for a in (about(s),)],
-                "quick": "mp4" in c.format.name}
+                "quick": "mp4" in c.format.name, "seconds": (c.duration or 0) / av.time_base}
 
 
 def _clean(raw: bytes, codec: str) -> str:

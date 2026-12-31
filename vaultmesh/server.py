@@ -96,6 +96,8 @@ class Server:
         app.router.add_get("/", self.index)
         app.router.add_get("/api/live", self.live)
         app.router.add_get("/api/stores", self.stores)
+        app.router.add_get("/api/frames", self.frames)
+        app.router.add_get("/api/sound", self.sound)
         app.router.add_get("/api/list", self.list)
         app.router.add_get("/api/state", self.state)
         app.router.add_get("/api/metrics", self.metrics)
@@ -289,6 +291,29 @@ class Server:
         ids = (self.m.shared(f"play:{request.query.get('id', '')}") or {}).get("ids", [])
         return web.json_response({"rows": [self._full(n) for i in ids if (n := self.m.by_id(i)) and not n.dead]})
 
+    async def frames(self, request):
+        """Pictures of a film. Without `make`, only when they were made before."""
+        n = self.m.need(request.query.get("path", ""))
+        if "make" not in request.query:
+            return web.json_response({"rows": self.e.shelf.get(f"strip:{self.e._seen(n)}") or []})
+        return web.json_response({"rows": await self.e.film_pictures(n)})
+
+    async def sound(self, request):
+        n = self.m.need(request.query.get("path", ""))
+        source = self.e.film_with_sound(n, int(request.query["track"]), float(request.query.get("from", 0)))
+        first = await anext(source)  # an error here is still a proper answer
+        out = web.StreamResponse(headers={"Content-Type": "video/mp4", "Cache-Control": "no-store"})
+        try:
+            await out.prepare(request)
+            await out.write(first)
+            async for data in source:
+                await out.write(data)
+        except ConnectionError:
+            pass
+        finally:
+            await source.aclose()
+        return out
+
     async def film(self, request):
         return web.json_response(await self.e.film(self.m.need(request.query.get("path", ""))))
 
@@ -347,6 +372,7 @@ class Server:
         first = request.headers.get("Range", "bytes=0-").startswith("bytes=0-")
         if first and request.method == "GET":
             self.m.opened(n.id)
+            self.e.note_opened(n)
             self.e.notices.write("open", n.id)
         return await send_file(request, self.e, n, headers)
 
