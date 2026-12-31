@@ -134,8 +134,13 @@ function region(id, deps, render) {
 }
 
 let layout = "";
+let pressed = false;  // a click is lost when its button is replaced between pressing and releasing
+document.addEventListener("pointerdown", () => { pressed = true; }, true);
+for (const end of ["pointerup", "pointercancel", "dragend"]) document.addEventListener(end, () => { pressed = false; setTimeout(draw); }, true);
+addEventListener("blur", () => { pressed = false; });
+
 function draw() {
-  if (!S) return;
+  if (!S || pressed) return;
   document.body.dataset.theme = S.settings.theme;
   document.body.toggleAttribute("data-private", S.settings.privacy);
   drawBar();
@@ -300,13 +305,14 @@ function lockedTile() {
 
 // ---------------------------------------------------------------- files
 
-let loads = 0, going = null;  // only the newest request counts; a refresh meanwhile asks for the folder being opened
-async function load(path = going ?? F.path) {
-  const turn = ++loads;
+let loads = 0, going = null, newest = null;
+/** Only the newest request counts, and earlier callers wait for it. A refresh meanwhile asks for the folder being opened. */
+const load = (path = going ?? F.path) => (newest = fetchList(path, ++loads));
+async function fetchList(path, turn) {
   going = path;
   const url = F.query ? `/api/list?q=${encodeURIComponent(F.query)}` : `/api/list?path=${encodeURIComponent(path)}`;
   const r = await fetch(url).catch(() => null), data = await r?.json().catch(() => null);
-  if (turn !== loads) return;
+  if (turn !== loads) return newest;
   going = null;
   if (!data) return;  // the connection notice says why
   if (r.status === 404 && path !== "/") return open("/");

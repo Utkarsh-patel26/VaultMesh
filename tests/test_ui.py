@@ -315,3 +315,31 @@ async def test_a_slow_answer_does_not_replace_the_folder_opened_after_it(page):
     await answered.wait()
     await page.wait_for_timeout(300)
     assert await page.locator(".item >> text=budget.xlsx").count() == 1
+
+
+async def test_a_replaced_reload_still_waits_for_the_list(page):
+    """Buttons act on the list after reloading it, also when another reload overtakes theirs."""
+    await page.wait_for_selector(".item >> text=notes.md")
+    held = []
+
+    async def hold(route):
+        held.append(route)
+        await asyncio.sleep(0.2 if len(held) == 1 else 0.8)
+        await route.continue_()
+    await page.route("**/api/list?path=%2F", hold)
+    await page.click(".item >> text=notes.md")
+    await page.click("text=Keep offline")
+    await page.wait_for_selector("text=Do not keep offline")
+    assert len(held) > 1
+
+
+async def test_a_click_counts_when_the_list_changes_during_it(page):
+    row = page.locator(".item", has_text="notes.md")
+    spot = await row.bounding_box()
+    await page.mouse.move(spot["x"] + 60, spot["y"] + 10)
+    await page.mouse.down()
+    await page.engine.receive("/zz new.txt", stream(b"x"), 1)  # sorted last, so the row stays under the mouse
+    await page.wait_for_timeout(500)
+    await page.mouse.up()
+    await page.wait_for_selector(".item.on >> text=notes.md")
+    await page.wait_for_selector(".item >> text=zz new.txt")

@@ -31,8 +31,8 @@ files = sorted((ROOT / "tests").glob("test_*.py"), key=lambda f: f.stem != "test
 for f in files:
     parts = {"": []}
     if f.stem == "test_ui":  # every test starts its own browser, so parts run side by side
-        parts = {" (files)": ["-k", "test_files"], " (safety)": ["-k", "test_safety or test_health"],
-                 " (rest)": ["-k", "not (test_files or test_safety or test_health)"]}
+        parts = {" (files)": ["-k", "test_files or test_health"], " (safety)": ["-k", "test_safety or test_sign_in"],
+                 " (rest)": ["-k", "not (test_files or test_health or test_safety or test_sign_in)"]}
     jobs += [(f.stem + label, "pytest", "-q", "--tb=short", str(f), *pick) for label, pick in parts.items()]
 with ThreadPoolExecutor(4) as pool:
     results = list(pool.map(lambda j: run(*j), jobs))

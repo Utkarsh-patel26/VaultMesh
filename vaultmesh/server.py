@@ -66,6 +66,7 @@ class Server:
     def __init__(self, engine: Engine):
         self.e, self.m = engine, engine.manifest
         self.ticket = secrets.token_urlsafe(32)
+        self._arriving: set[str] = set()  # names given to uploads that are not in the list yet
         self._inboxes: dict[str, Inbox] = {}
         self.on_show = lambda: None
         self.on_quit = None
@@ -277,12 +278,17 @@ class Server:
         return web.json_response(self._row(n, self.m.path_of(n)))
 
     async def _receive(self, query, source, size):
-        path = query["path"]
-        if "keep" in query and self.m.find(path):
-            head, _, name = path.rpartition("/")
-            path = f"{head}/{self.m.free_name(self.m.need(head or '/').id, name)}"
-        stamp = query.get("mtime")
-        return await self.e.receive(path, source, size, float(stamp) if stamp else None)
+        path, stamp = query["path"], query.get("mtime")
+        if "keep" not in query:
+            return await self.e.receive(path, source, size, float(stamp) if stamp else None)
+        head, _, name = path.rpartition("/")
+        folder = self.m.find(head or "/")  # a new folder is made by the first file that arrives
+        path = f"{head}/{self.m.free_name(folder.id if folder else '', name, lambda n: fold(f'{head}/{n}') in self._arriving)}"
+        self._arriving.add(fold(path))
+        try:
+            return await self.e.receive(path, source, size, float(stamp) if stamp else None)
+        finally:
+            self._arriving.discard(fold(path))
 
     async def chats(self, request):
         self.e._need_ready()

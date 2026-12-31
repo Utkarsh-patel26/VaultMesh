@@ -14,6 +14,7 @@ import sqlite3
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -428,12 +429,13 @@ class Manifest:
                 self._write(i)
             return self.by_id(ids[source])
 
-    def free_name(self, parent: str, name: str) -> str:
-        if not self.child(parent, name):
+    def free_name(self, parent: str, name: str, taken: Callable[[str], bool] = lambda name: False) -> str:
+        """`taken` tells about names promised to files that are still on their way."""
+        if not self.child(parent, name) and not taken(name):
             return name
         stem, ext = split_ext(name)
         i = 2
-        while self.child(parent, f"{stem} ({i}){ext}"):
+        while self.child(parent, f"{stem} ({i}){ext}") or taken(f"{stem} ({i}){ext}"):
             i += 1
         return f"{stem} ({i}){ext}"
 

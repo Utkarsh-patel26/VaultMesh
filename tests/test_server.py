@@ -2,7 +2,7 @@ import asyncio
 
 import aiohttp
 import pytest
-from conftest import read, stream
+from conftest import read, stream, until
 
 from vaultmesh.server import Server
 
@@ -164,3 +164,24 @@ async def test_a_window_that_vanishes_ends_its_upload(srv, ui, monkeypatch):
     r = await ui.put("/api/file", params={"path": "/half.bin", "id": "x", "at": 1000, "size": 5000}, data=b"1" * 1000)
     assert r.status >= 400 and "stopped sending" in (await r.json())["error"]
     assert not srv._inboxes
+
+
+async def test_equal_names_arriving_together_are_all_kept(srv, ui):
+    put, together = srv.e.carrier.put, asyncio.Event()
+
+    async def slow(*a, **k):
+        await together.wait()
+        return await put(*a, **k)
+    srv.e.carrier.put = slow
+
+    async def send(path, text):
+        async with ui.put(f"{srv.base}/api/file?path={path}&keep=1", data=text) as r:
+            assert r.status == 200
+    jobs = [asyncio.create_task(send(p, t)) for p, t in
+            (("/a.txt", b"one"), ("/A.txt", b"two"), ("/a.txt", b"three"), ("/new/b.txt", b"four"), ("/new/b.txt", b"five"))]
+    await until(lambda: len(srv.e.transfers) == 5)
+    together.set()
+    await asyncio.gather(*jobs)
+    m = srv.e.manifest
+    assert sorted(m.path_of(n).lower() for n in m.files()) == ["/a (2).txt", "/a (3).txt", "/a.txt", "/new/b (2).txt", "/new/b.txt"]
+    assert not m.trash() and not srv._arriving
