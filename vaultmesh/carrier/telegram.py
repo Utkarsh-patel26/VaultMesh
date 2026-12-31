@@ -1,19 +1,24 @@
 """The real carrier: a Telegram user account over MTProto (Telethon)."""
 
 import asyncio
+import copy
 import random
 import time
 from collections import OrderedDict
 
 from telethon import TelegramClient, errors, functions, types, utils
+from telethon.network import MTProtoSender
 from telethon.sessions import StringSession
+from telethon.tl.alltlobjects import LAYER
 
 from .. import __version__
 from ..sealing import BLOCK
 from . import FOLDER_MARK, HOLD_MARK, SNAPSHOT, Chat, Gone, Media, SignedOut, reblock
 
 SMALL = 10 * 1024 * 1024        # Telegram wants the "big file" calls above this
-PARALLEL_UPLOADS = 6
+LANES = 16                      # extra connections for uploading: one carries only about 2.5 MB/s, whatever the line can do
+PARALLEL_UPLOADS = LANES * 2    # more in flight on one connection makes it slower, not faster
+LANE_IDLE = 60
 PARALLEL_DOWNLOADS = 8
 MAX_FLOOD_WAIT = 3 * 3600
 LOCATION_TTL = 30 * 60
@@ -67,6 +72,11 @@ class TelegramCarrier:
         self._media: OrderedDict[tuple[str, int], tuple[object, float]] = OrderedDict()
         self._downloads = asyncio.Semaphore(PARALLEL_DOWNLOADS)
         self._phone: tuple[str, str] | None = None
+        self._lanes: list[MTProtoSender | None] = [None] * LANES
+        self._lane_locks = [asyncio.Lock() for _ in range(LANES)]
+        self._uploading = 0
+        self._lane_timer: asyncio.TimerHandle | None = None
+        self._closing: asyncio.Task | None = None
 
     # ------------------------------------------------------------ calls that survive bad weather
 
@@ -148,7 +158,48 @@ class TelegramCarrier:
         await self.client.log_out()
 
     async def close(self) -> None:
+        if self._lane_timer:
+            self._lane_timer.cancel()
+        await self._close_lanes()
         await self.client.disconnect()
+
+    # ------------------------------------------------------------ extra connections for uploads
+
+    async def _open_lane(self) -> MTProtoSender:
+        """Another connection to the account's own data centre, with the key we are signed in with."""
+        c, s = self.client, self.client.session
+        lane = MTProtoSender(s.auth_key, loggers=c._log, retries=2)
+        try:
+            async with asyncio.timeout(20):
+                await lane.connect(c._connection(s.server_address, s.port, s.dc_id, loggers=c._log, proxy=c._proxy))
+                hello = copy.copy(c._init_request)
+                hello.query = functions.help.GetConfigRequest()
+                await lane.send(functions.InvokeWithLayerRequest(LAYER, functions.InvokeWithoutUpdatesRequest(hello)))
+        except BaseException:
+            await lane.disconnect()
+            raise
+        return lane
+
+    async def _send_piece(self, i: int, request):
+        """Spread pieces over the lanes. Without a lane the main connection does the work."""
+        n = i % LANES
+        async with self._lane_locks[n]:
+            lane = self._lanes[n]
+            if lane is None or not lane.is_connected():
+                self._lanes[n] = lane = None
+                try:
+                    self._lanes[n] = lane = await self._open_lane()
+                except (*HICCUPS, errors.RPCError):
+                    pass
+        return await (lane.send(request) if lane else self.client(request))
+
+    async def _close_lanes(self) -> None:
+        lanes, self._lanes = [x for x in self._lanes if x], [None] * LANES
+        await asyncio.gather(*(x.disconnect() for x in lanes), return_exceptions=True)
+
+    def _rest_lanes(self) -> None:
+        if not self._uploading:
+            self._closing = asyncio.create_task(self._close_lanes())
 
     # ------------------------------------------------------------ chats
 
@@ -242,7 +293,7 @@ class TelegramCarrier:
             nonlocal sent
             request = (functions.upload.SaveBigFilePartRequest(file_id, i, total, data) if big
                        else functions.upload.SaveFilePartRequest(file_id, i, data))
-            await self._call(lambda: self.client(request), tries=8)
+            await self._call(lambda: self._send_piece(i, request), tries=8)
             sent += len(data)
             if progress:
                 progress(sent)
@@ -260,6 +311,9 @@ class TelegramCarrier:
             async for b in blocks:
                 yield b
 
+        self._uploading += 1
+        if self._lane_timer:
+            self._lane_timer.cancel()
         try:
             async for data, last in every():
                 received += len(data)
@@ -273,6 +327,8 @@ class TelegramCarrier:
         finally:
             for t in flying:
                 t.cancel()
+            self._uploading -= 1
+            self._lane_timer = asyncio.get_running_loop().call_later(LANE_IDLE, self._rest_lanes)
         if size is not None and received != size:
             raise OSError(f"Upload stopped at {received} of {size} bytes")
         handle = types.InputFileBig(file_id, count, name) if big else types.InputFile(file_id, count, name, "")

@@ -100,6 +100,23 @@ async def test_a_copy_that_stops_leaves_nothing(files, monkeypatch):
     assert not files.m.files() and not files.drafts
 
 
+async def test_a_file_in_transit_cannot_be_opened(files, monkeypatch):
+    """Explorer asks about a file while copying it; that request must end at once."""
+    monkeypatch.setattr(mount, "IN_MEMORY", MB)
+
+    def work():
+        fh = files.create("/big", 0)
+        files.truncate("/big", 3 * MB, fh)
+        files.write("/big", b"x" * MB, 0, fh)
+        assert files.getattr("/big")["st_size"] == 3 * MB
+        fails(errno.EACCES, files.open, "/big", os.O_RDONLY)
+        files.write("/big", b"x" * 2 * MB, MB, fh)  # the last block: stored now
+        files.release("/big", files.open("/big", os.O_RDONLY))
+        files.release("/big", fh)
+    await asyncio.to_thread(work)
+    assert files.m.need("/big").size == 3 * MB
+
+
 async def test_a_failed_upload_is_reported_or_kept(files):
     async def broken(*a, **k):
         raise OSError("down")
@@ -156,3 +173,25 @@ async def test_reading_ahead(files):
         return out
     assert await asyncio.to_thread(work) == data
     assert sorted(asked) == list(range(12))  # every block once, although reads and read-ahead overlap
+
+
+async def test_a_file_being_copied_out_refuses_others_but_a_playing_one_does_not(files, monkeypatch):
+    data = bytes(4 * MB)
+    await files.e.receive("/v.mkv", stream(data), len(data))
+    block, gate = files.e.carrier.block, asyncio.Event()
+
+    async def slow(*a):
+        await gate.wait()
+        return await block(*a)
+    files.e.carrier.block = slow
+    fh = await asyncio.to_thread(files.open, "/v.mkv", os.O_RDONLY)
+    one = asyncio.create_task(asyncio.to_thread(files.read, "/v.mkv", MB, 0, fh))
+    await asyncio.sleep(0.1)
+    await asyncio.to_thread(lambda: files.release("/v.mkv", files.open("/v.mkv", os.O_RDONLY)))
+    two = asyncio.create_task(asyncio.to_thread(files.read, "/v.mkv", MB, MB, fh))
+    await asyncio.sleep(0.1)
+    await asyncio.to_thread(lambda: fails(errno.EACCES, files.open, "/V.mkv", os.O_RDONLY))
+    gate.set()
+    await asyncio.gather(one, two)
+    await asyncio.sleep(0.4)
+    await asyncio.to_thread(lambda: files.release("/v.mkv", files.open("/v.mkv", os.O_RDONLY)))

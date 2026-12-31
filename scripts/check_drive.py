@@ -109,8 +109,21 @@ def main() -> int:
             say(vol.startswith(rt.engine.config["label"] + "|Fixed|"), f"looks like a local disk: {vol}")
 
             rt.engine.cargo.up.set(slow * MB)
+            worst, copying = [0.0], threading.Event()
+
+            def look():
+                """What Explorer does to a file that is being copied. It once waited for the whole copy."""
+                while not copying.wait(0.2):
+                    began = time.monotonic()
+                    os.path.exists(root + "movie.bin") and os.stat(root + "movie.bin")
+                    worst[0] = max(worst[0], time.monotonic() - began)
+            looker = threading.Thread(target=look, daemon=True)
+            looker.start()
             with Watch(cache) as w:
                 explorer(2, big, root + "movie.bin")
+            copying.set()
+            looker.join()
+            say(worst[0] < 1.5, f"looking at the file during the copy takes at most {worst[0]:.2f} s")
             rt.engine.cargo.up.set(0)
             say(w.peak < 20 * MB, f"copy in, {mb} MB in {w.secs:.0f} s, most disk used by the cache {w.peak / MB:.1f} MB")
             node = rt.engine.manifest.find("/movie.bin")

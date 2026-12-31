@@ -70,6 +70,21 @@ def tg(monkeypatch):
     waits = []
     c = T.TelegramCarrier(1, "0" * 32, on_wait=waits.append)
     c.client, c.waits = FakeClient(), waits
+    c.lanes = []
+
+    async def lane():
+        lane = SimpleNamespace(up=True, sent=0)
+
+        async def send(req):
+            lane.sent += 1
+            return await c.client(req)
+
+        async def disconnect():
+            lane.up = False
+        lane.send, lane.disconnect, lane.is_connected = send, disconnect, lambda: lane.up
+        c.lanes.append(lane)
+        return lane
+    c._open_lane = lane
     c._peers["hold"] = types.InputPeerChannel(1, 1)
 
     async def nap(_):
@@ -141,3 +156,24 @@ def test_describe_names_and_filters():
     assert T.describe(msg([voice], "audio/ogg"), True) is None
     assert T.describe(msg([voice], "audio/ogg"), False).name.startswith("audio_")
     assert T.describe(msg([types.DocumentAttributeSticker("", types.InputStickerSetEmpty())]), False) is None
+
+
+async def test_uploads_share_several_connections(tg):
+    data = bytes(20 * 1024 * 1024)
+    await tg.put("hold", "f", "", len(data), stream(data))
+    assert len(tg.lanes) == T.LANES and all(x.sent >= 2 for x in tg.lanes)
+    tg.lanes[0].up = False  # a dropped connection is replaced
+    await tg.put("hold", "f", "", len(data), stream(data))
+    assert len(tg.lanes) == T.LANES + 1
+    tg._rest_lanes()
+    await tg._closing
+    assert not any(x.up for x in tg.lanes) and not any(tg._lanes)
+
+
+async def test_uploads_work_without_extra_connections(tg):
+    async def refused():
+        raise ConnectionError
+    tg._open_lane = refused
+    data = bytes(range(256)) * 50_000
+    msg = await tg.put("hold", "f", "", len(data), stream(data))
+    assert tg.client.msgs[msg].data == data

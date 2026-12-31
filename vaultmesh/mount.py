@@ -60,6 +60,11 @@ class Draft:
         self.queue: asyncio.Queue | None = None
         self.upload = None            # the running upload, once streaming
         self.streamed = False         # the bytes were passed on and are no longer here
+        self.saving = False
+
+    @property
+    def in_transit(self) -> bool:
+        return self.saving or (self.streamed and self.dirty and not self.lost)
 
     # -------------------------------------------------------- called by the file system
 
@@ -193,7 +198,11 @@ class Draft:
                     for i in range(0, len(data), 1 << 20):
                         yield data[i:i + (1 << 20)]
                 self.upload = self.files.start(self.files.e.receive(self.path, once(), len(data), self.mtime))
-                self.node = self.upload.result()
+                self.saving = True
+                try:
+                    self.node = self.upload.result()
+                finally:
+                    self.saving = False
             self.dirty = False
 
     def abandon(self) -> None:
@@ -206,6 +215,42 @@ class Draft:
             self.files.call(self.files.m.touch, self.path, mtime)
 
 
+class CopiesOut:
+    """Which files are being copied off the drive right now.
+
+    WinFsp keeps a file locked while any read of it is unanswered. A copy always has several under way, so the file is
+    never free, and another opener would retry without a pause until the copy ends, freezing Explorer. Such an opener
+    is refused instead. Programs that play or show a file read one block at a time and leave gaps, so they share it."""
+
+    LINGER = 0.3
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._running: dict[str, int] = {}
+        self._until: dict[str, float] = {}
+
+    def begin(self, key: str) -> None:
+        with self._lock:
+            self._running[key] = n = self._running.get(key, 0) + 1
+            if n > 1:
+                self._until[key] = float("inf")
+
+    def end(self, key: str) -> None:
+        with self._lock:
+            self._running[key] -= 1
+            if self._running[key] < 2 and key in self._until:
+                self._until[key] = time.monotonic() + self.LINGER
+            if not self._running[key]:
+                del self._running[key]
+
+    def __contains__(self, key: str) -> bool:
+        with self._lock:
+            if self._until.get(key, 0) > time.monotonic():
+                return True
+            self._until.pop(key, None)
+            return False
+
+
 class Files:
     """What WinFsp and FUSE call. Paths always start with a slash."""
 
@@ -216,6 +261,7 @@ class Files:
         self.drafts: dict[str, Draft] = {}
         self.open_files: dict[int, tuple] = {}   # number -> (draft or None, node or None)
         self.reading: dict[int, int] = {}        # number -> where the last read ended
+        self.copies_out = CopiesOut()
         self._numbers = itertools.count(1)
         self._lock = threading.RLock()
         self._warm: set[asyncio.Task] = set()
@@ -375,10 +421,16 @@ class Files:
         return self._number(self._draft(path, True), None)
 
     def open(self, path, flags):
+        if fold(path) in self.copies_out:
+            raise fail(errno.EACCES)
         if flags & WRITES:
             self.call(self._changing, lambda: None)
         with self._lock:
             d = self.drafts.get(fold(path))
+            if d and d.in_transit and d.users:
+                # Never let this through: WinFsp locks the file while a block uploads and retries other openers without
+                # a pause, which freezes Explorer and burns a processor core for as long as the copy runs.
+                raise fail(errno.EACCES)
             if not flags & WRITES and (d is None or d.lost):
                 if (node := self.call(self.m.find, path)) is None:
                     raise fail(errno.ENOENT)
@@ -401,6 +453,13 @@ class Files:
         return self.open_files[fh][0].write(data, offset)
 
     def read(self, path, size, offset, fh):
+        self.copies_out.begin(fold(path))
+        try:
+            return self._read(size, offset, fh)
+        finally:
+            self.copies_out.end(fold(path))
+
+    def _read(self, size, offset, fh):
         draft, node = self.open_files[fh]
         if draft:
             if draft.dirty or draft.node is None or draft.loaded and not draft.streamed:
