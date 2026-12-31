@@ -24,6 +24,28 @@ jobs:
       - run: uv run python scripts/check.py
       - run: uv run python scripts/check_folder.py
 
+  server:  # the container, started with pretend storage
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f deploy/Dockerfile -t vaultmesh .
+      - run: |
+          docker run -d --name real --network host --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -v state:/state vaultmesh
+          docker run -d --name demo --network host --cap-drop ALL --entrypoint sh vaultmesh -c "exec vaultmesh --demo --port 8766 serve"
+          sleep 12
+          for port in 8765 8766; do test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$port/)" = 401; done
+          ticket=$(docker exec demo python -c "import json,glob;print(json.load(open(glob.glob('/home/vaultmesh/**/running.json',recursive=True)[0]))['ticket'])")
+          curl -sf -c jar -L "http://127.0.0.1:8766/?ticket=$ticket" -o /dev/null
+          echo hello > a.txt
+          curl -sf -b jar -T a.txt "http://127.0.0.1:8766/api/file?path=/a.txt"
+          test "$(curl -sf -b jar 'http://127.0.0.1:8766/api/file?path=/a.txt')" = hello
+          docker stop -t 30 real demo
+          test "$(docker inspect -f '{{.State.ExitCode}}' real)" != 137
+      - if: always()
+        run: docker logs real; docker logs demo 2>&1 | grep -v ticket
+
   mac:
     if: inputs.mac
     runs-on: macos-latest

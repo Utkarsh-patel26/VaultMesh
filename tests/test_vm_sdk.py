@@ -13,7 +13,7 @@ async def exercise(core):
 
     assert Path(engine.__file__).resolve().is_relative_to(core)
     engine.Config.save = lambda self: None
-    engine.Drive = Mock(return_value=Mock(unmount=AsyncMock(), view=lambda: {}, queue_view=list))
+    engine.Drive = Mock(return_value=Mock(extra={}, unmount=AsyncMock(), view=lambda: {}, queue_view=list))
     e = engine.Engine(Path.cwd() / "demo", demo=True)
     e.config.update(auto_mount=False, letter="Z")
     server = Server(e)
