@@ -10,12 +10,15 @@ stored size means the block is compressed with Zstandard.
 
 import base64
 import hashlib
+import json
 from bisect import bisect_left
 from collections.abc import AsyncIterator, Iterator
 
 import numpy as np
+import zstandard
 
 ROW = 22
+DAMAGED = "Stored data is damaged."
 WINDOW = 8
 LEAST, USUAL_BITS, MOST = 256 << 10, 20, 4 << 20   # cuts fall about 1 MB apart
 EVEN = 8 << 20
@@ -135,3 +138,53 @@ class Index:
 
     def find(self, h: bytes, size: int, chat: str, key: str) -> tuple | None:
         return self._at.get(self._key(h, size, chat, key))
+
+    def drop(self, refs: set[tuple[str, int]]) -> None:
+        """These messages are gone or about to go."""
+        self._at = {k: v for k, v in self._at.items() if (v[0]["c"], v[0]["m"]) not in refs}
+
+
+# ---------------------------------------------------------------- compression
+
+SAMPLE = 64 << 10
+
+
+def shrink(data: bytes) -> bytes:
+    """Compressed if that saves at least 5 %. A sample tells first, because most big files are compressed already."""
+    if len(data) < 256:
+        return data
+    if len(data) > 4 * SAMPLE:
+        mid = len(data) // 2
+        if len(zstandard.ZstdCompressor(1).compress(data[mid:mid + SAMPLE])) > SAMPLE * 0.97:
+            return data
+    out = zstandard.ZstdCompressor(3).compress(data)
+    return out if len(out) < len(data) * 0.95 else data
+
+
+def grow(data: bytes, size: int) -> bytes:
+    try:
+        out = zstandard.ZstdDecompressor().decompress(data, max_output_size=size)
+    except zstandard.ZstdError as e:
+        raise OSError(DAMAGED) from e
+    if len(out) != size:
+        raise OSError(DAMAGED)
+    return out
+
+
+# ---------------------------------------------------------------- recipes: how to put a file together, kept with its data
+
+END = b"STOWREC1"
+
+
+def recipe(about: dict) -> bytes:
+    raw = zstandard.ZstdCompressor(3).compress(json.dumps(about, separators=(",", ":")).encode())
+    return raw + len(raw).to_bytes(4, "big") + END
+
+
+def recipe_size(tail: bytes) -> int:
+    """Length of a recipe that ends with `tail`, or 0."""
+    return int.from_bytes(tail[-12:-8], "big") + 12 if tail[-8:] == END else 0
+
+
+def read_recipe(raw: bytes) -> dict:
+    return json.loads(zstandard.ZstdDecompressor().decompress(raw[:-12], max_output_size=64 << 20))

@@ -42,7 +42,8 @@ class Chat:
 
 
 class Carrier(Protocol):
-    async def put(self, chat: str, name: str, caption: str, size: int | None, chunks: AsyncIterator[bytes],
+    # `caption` may be a function; it is called once, after the last byte was read.
+    async def put(self, chat: str, name: str, caption: str | Callable[[], str], size: int | None, chunks: AsyncIterator[bytes],
                   progress: Callable[[int], None] | None = None) -> int: ...
     async def block(self, chat: str, msg: int, index: int) -> bytes: ...
     async def delete(self, chat: str, ids: list[int]) -> None: ...

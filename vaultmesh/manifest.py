@@ -8,6 +8,7 @@ computers exchange snapshots does not matter.
 Deleting marks a node dead but keeps its parts: that is the trash. Purging is a later, separate step.
 """
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -18,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import query
+from . import chunks, query
 from .clock import Clock
 
 ROOT = "root"
@@ -117,6 +118,20 @@ def ref(part: dict) -> tuple[str, int]:
 def upload_id(part: dict) -> str:
     """Identifies the uploaded bytes themselves; survives being forwarded to another channel."""
     return part.get("u") or f"{part['c']}:{part['m']}"
+
+
+def content(n: Node) -> tuple:
+    """What was uploaded and in which order; equal for the same contents on every computer, also after forwarding."""
+    return tuple((upload_id(p), p.get("at", 0), p["n"]) for p in n.parts)
+
+
+def fingerprint(n: Node) -> tuple | None:
+    """Equal for files with equal contents that were cut the same way. None when unknown."""
+    if not all("h" in p or "b" in p for p in n.parts):
+        return None
+    if all("b" in p for p in n.parts):
+        return "b", hashlib.sha256(b"".join(h + size.to_bytes(3, "big") for p in n.parts for h, size, _ in chunks.rows(p))).digest()
+    return tuple((p.get("h"), p["n"]) for p in n.parts) if all("h" in p for p in n.parts) else None
 
 
 class Manifest:
@@ -256,6 +271,10 @@ class Manifest:
         got = [n for i in opens if (n := self.by_id(i)) and not n.dead]
         return sorted(got, key=lambda n: opens[n.id][::-1] if view == "recent" else opens[n.id], reverse=True)
 
+    def stored(self) -> list[Node]:
+        """Files whose bytes still exist, trash included."""
+        return self._query("purged=0 AND parts<>'[]'")
+
     def biggest(self, limit: int = 50) -> list[Node]:
         return self._query("dead=0 AND kind='f' ORDER BY size DESC LIMIT ?", limit)
 
@@ -264,17 +283,17 @@ class Manifest:
         their stored bytes count as one; files stored before fingerprints existed cannot be compared."""
         groups: dict[tuple, dict[tuple, Node]] = defaultdict(dict)
         for n in self._query("dead=0 AND kind='f' AND parts<>'[]' ORDER BY ctime, id"):
-            if all("h" in p for p in n.parts):
-                groups[tuple((p["h"], p["n"]) for p in n.parts)].setdefault(tuple(ref(p) for p in n.parts), n)
+            if key := fingerprint(n):
+                groups[key].setdefault(tuple(ref(p) for p in n.parts), n)
         out = [list(g.values()) for g in groups.values() if len(g) > 1]
         return sorted(out, key=lambda g: -g[0].size * (len(g) - 1))
 
     def share_parts(self, keep: Node, other: Node) -> list[dict]:
         """Point every file stored as `other` at `keep`'s bytes. Returns parts nothing needs any more."""
-        was = [ref(p) for p in other.parts]
+        was = content(other)
         with self._tx():
             for n in self._query("purged=0 AND kind='f' AND size=?", other.size):
-                if [ref(p) for p in n.parts] == was:
+                if content(n) == was:
                     n.parts = keep.parts
                     self._write(n)
         return self.unused(other.parts)
@@ -286,6 +305,14 @@ class Manifest:
             t = self.db.execute("SELECT count(*) FROM nodes WHERE dead>0 AND purged=0 AND kind='f'").fetchone()[0]
             self._stats = {"files": f, "folders": d, "bytes": b, "trashed": t}
         return self._stats
+
+    def enlist(self) -> None:
+        """Let other computers know that this one uses the list too."""
+        if self.shared(f"device:{self.clock.device}") is None:
+            self.share(f"device:{self.clock.device}", 1)
+
+    def shared_with_others(self) -> bool:
+        return bool(set(self.shared_prefix("device:")) - {self.clock.device})
 
     def live_refs(self) -> set[tuple[str, int]]:
         """Messages something still needs, trash included."""
@@ -506,7 +533,7 @@ class Manifest:
         """Make the tree look as it did in an earlier export. What came later goes to the trash, replaced contents become
         versions, and everything counts as a new change, so other computers follow. A file whose bytes were deleted
         since is left as it is now and reported."""
-        if data.get("format") != "vaultmesh-manifest" or data.get("v") != 1:
+        if data.get("format") != "vaultmesh-manifest" or data.get("v") not in (1, 2):
             raise ValueError("This copy was written by an incompatible version.")
         then = {n.id: n for n in map(self._node, data["nodes"]) if not n.dead}
         used, missing = self.live_refs(), []
@@ -562,13 +589,15 @@ class Manifest:
     # ------------------------------------------------------------ exchange with other computers
 
     def export(self) -> dict:
-        return {"format": "vaultmesh-manifest", "v": 1,
-                "nodes": [list(r) for r in self.db.execute(f"SELECT {COLUMNS} FROM nodes ORDER BY id")],
+        rows = [list(r) for r in self.db.execute(f"SELECT {COLUMNS} FROM nodes ORDER BY id")]
+        # Version 2: parts may be pieces of a message. Older programs must refuse the list, not misread it.
+        return {"format": "vaultmesh-manifest", "v": 2 if any('"at":' in r[5] for r in rows) else 1,
+                "nodes": rows,
                 "shared": [list(r) for r in self.db.execute("SELECT key,value,stamp FROM shared ORDER BY key")]}
 
     def merge(self, other: dict) -> tuple[bool, bool]:
         """Fold in another computer's snapshot. Returns (we changed, they are missing something)."""
-        if other.get("format") != "vaultmesh-manifest" or other.get("v") != 1:
+        if other.get("format") != "vaultmesh-manifest" or other.get("v") not in (1, 2):
             raise ValueError("This snapshot was written by an incompatible version.")
         changed = behind = False
         outvoted: list[Node] = []
@@ -605,14 +634,13 @@ class Manifest:
     def _rescue(self, outvoted: list[Node]) -> bool:
         """Both computers replaced the same file: the version that lost goes to the trash. A version
         is only new work if its upload is unknown here, including among purged items."""
-        known = {upload_id(p) for (t,) in self.db.execute("SELECT parts FROM nodes WHERE parts<>'[]'")
-                 for p in json.loads(t)}
+        known = {content(n) for n in self._query("parts<>'[]'")}
         saved = False
         for n in outvoted:
-            ids = [upload_id(p) for p in n.parts]
-            if known.issuperset(ids):
+            if content(n) in known:
                 continue
-            known.update(ids)
+            known.add(content(n))
+            ids = [upload_id(p) + (f"@{p['at']}" if "at" in p else "") for p in n.parts]
             nid = f"{n.id}.{fixed_id('outvoted:' + ','.join(ids))}"
             self._write(Node(nid, n.parent, n.name, "f", n.size, n.parts, n.mtime, n.ctime,
                              dead=self._now(), batch=nid))

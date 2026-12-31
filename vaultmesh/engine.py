@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from . import sealing
+from . import chunks, sealing
 from .backup import Backups
 from .cargo import NO_INTERNET, BlockCache, Cargo, Locked
 from .carrier import MARK, SNAPSHOT, Gone, SignedOut
@@ -42,6 +42,8 @@ LISTS_EVERY = 3600
 OFFLINE_EVERY = 60
 RETRY_OFFLINE = 15
 WATCH_LOCK = 5
+FLIGHT_KEPT = 86400          # what arrived of an upload that broke off
+GRACE = 900                  # how long other computers have to say that they use a message too
 
 
 @dataclass
@@ -57,6 +59,7 @@ class Transfer:
     task: asyncio.Task | None = None
     paused: bool = False
     first: bool = False        # others of its kind wait for it
+    held: set = field(default_factory=set)  # messages this upload shares blocks with
 
     def view(self) -> dict:
         return {"id": self.id, "path": self.path, "kind": self.kind, "total": self.total, "done": self.done,
@@ -172,7 +175,7 @@ class Engine:
                                            "write_cache_gb", "read_cache_mb", "trash_days", "import_auto", "import_mode",
                                            "import_minutes", "import_time", "start_hidden", "theme", "privacy", "read_only", "up_limit_kb",
                                            "down_limit_kb", "scrub_mb_day", "lock_minutes", "lock_with_screen",
-                                           "list_backups", "backup_minutes")}
+                                           "list_backups", "backup_minutes", "part_mb", "share_blocks")}
             | {"cache_dir": str(c.cache_root), "data_dir": str(c.root), "api_id": c["api_id"]},
             "cache_bytes": self.cache.bytes, "log": list(self.lines)[-150:],
         }
@@ -336,6 +339,8 @@ class Engine:
             self.config.update(hold=hold)
             self.manifest.set_local("user", self.user)
         self.cargo = Cargo(self.carrier, self.cache, self._master)
+        self.cargo.part_size = self.config["part_mb"] << 20
+        self._reindex()
         self.cargo.offline, self.cargo.reachable = self.offline_files, lambda: not self.offline
         self._set_limits()
         self._check_lock()
@@ -345,6 +350,8 @@ class Engine:
         except (OSError, ValueError) as e:
             self.sync_error = str(e)
             self.fail("Could not read the saved file list", e)
+        if not self.locked and not self.sync_error:
+            self.manifest.enlist()
         self.status = "ready"
         self.log("No internet connection. Your files are listed, and those kept on this computer open." if self.offline
                  else f"Signed in as {self.user['name']}.")
@@ -357,6 +364,15 @@ class Engine:
         self._chores = asyncio.create_task(self._run_chores())
         if self.config["auto_mount"] and not self.demo and self.drive.ready():
             self.spawn(self.drive.mount(), "Could not mount the drive")
+
+    def _reindex(self) -> None:
+        """Learn which blocks are stored. Trash counts: its messages stay until they are swept."""
+        if self.cargo:
+            self.cargo.index = chunks.Index()
+            for n in self.manifest.stored():
+                self.cargo.index.add(n.parts)
+            for f in self.manifest.local("flight", {}).values():
+                self.cargo.index.add(f["parts"])
 
     async def sign_out(self) -> None:
         if self.status == "ready" and self.manifest.local("dirty") and not self.locked:
@@ -462,6 +478,7 @@ class Engine:
         self.config.update(master_key=master.hex(), seal_uploads=self.manifest.local("seal_choice", True))
         self._foreign_vault = None
         self.locked, self.touched = False, time.monotonic()
+        self.manifest.enlist()
         self.log("Vault unlocked on this computer.")
 
     async def _rewrap(self, master: bytes, passphrase: str) -> None:
@@ -578,6 +595,7 @@ class Engine:
             self.manifest.set_local("merged", [*self.manifest.local("merged", []), msg])
             if changed:
                 self.revision += 1
+                self._reindex()
                 self.log("Changes from another computer arrived.")
         self._check_lock()
         self.sync_error = ""
@@ -711,6 +729,22 @@ class Engine:
                 self.emit()
         self.spawn(run(), "Import failed")
 
+    def _land(self, key: str, path: str, parts: list[dict]) -> None:
+        """Remember what arrived of an unfinished upload. If it breaks off, or this computer does, sending the file again
+        continues after these messages."""
+        flight = self.manifest.local("flight", {})
+        flight.setdefault(key, {"path": path, "at": time.time(), "parts": []})["parts"] += parts
+        self.manifest.set_local("flight", flight)
+
+    def _settle(self, key: str, keep: bool) -> list[dict]:
+        """An upload ended. `keep` leaves its messages for the next try."""
+        flight = self.manifest.local("flight", {})
+        if key not in flight or keep:
+            return []
+        parts = flight.pop(key)["parts"]
+        self.manifest.set_local("flight", flight)
+        return parts
+
     def discard(self, parts: list[dict], delay: float = 0) -> None:
         """Queue stored messages for deletion. Only messages VaultMesh itself sent are ever deleted."""
         mine = [[p["c"], p["m"], time.time() + delay] for p in parts if p.get("o")]
@@ -723,15 +757,20 @@ class Engine:
         await self.pull()
         if self.locked or self.frozen:  # the trash may hold the only good versions
             return
-        self.discard(self.manifest.expire(time.time() - self.config["trash_days"] * 86400))
+        self._purged(self.manifest.expire(time.time() - self.config["trash_days"] * 86400))
+        for key, f in self.manifest.local("flight", {}).items():
+            if key not in self.transfers and f["at"] < time.time() - FLIGHT_KEPT:
+                self.discard(self._settle(key, keep=False))
         queue, now = self.manifest.local("discard", []), time.time()
-        used = self.manifest.live_refs()
-        ready = [q for q in queue if q[2] <= now]
+        used = self.manifest.live_refs() | {ref(p) for f in self.manifest.local("flight", {}).values() for p in f["parts"]}
+        held = set().union(*(t.held for t in self.transfers.values()))  # an upload in progress shares blocks with these
+        ready = [q for q in queue if q[2] <= now and (q[0], q[1]) not in held]
         groups: dict[str, list[int]] = {}
         for c, m, _ in ready:
             if (c, m) not in used:
                 groups.setdefault(c, []).append(m)
         failed = set()
+        self.cargo.index.drop({(c, m) for c, ids in groups.items() for m in ids})
         for chat, ids in groups.items():
             try:
                 await self.carrier.delete(chat, ids)
@@ -741,8 +780,12 @@ class Engine:
         done = [q for q in ready if q[0] not in failed]
         self.manifest.set_local("discard", [q for q in self.manifest.local("discard", []) if q not in done])
 
+    def _purged(self, parts: list[dict]) -> None:
+        """Another computer may have just stored a file that shares blocks with these, so wait until it could say so."""
+        self.discard(parts, delay=GRACE if self.manifest.shared_with_others() else 0)
+
     async def empty_trash(self, node_id: str | None = None) -> None:
-        self.discard(self.manifest.empty_trash(node_id))
+        self._purged(self.manifest.empty_trash(node_id))
         await self.sweep()
 
     # ------------------------------------------------------------ transfers
@@ -786,7 +829,9 @@ class Engine:
 
         async def work() -> list[dict]:
             chat = await self.harbor.chat_for(path)
-            return await self.cargo.stow(self._paced(sampled(source, head), t), total, path, chat, self.config["seal_uploads"], progress)
+            return await self.cargo.stow(self._paced(sampled(source, head), t), total, path, chat, self.config["seal_uploads"], progress,
+                                         mtime=mtime or time.time(), share=self.config["share_blocks"], held=t.held,
+                                         landed=lambda parts: self._land(t.id, path, parts))
 
         t.task = asyncio.create_task(work())
         self.emit()
@@ -796,6 +841,8 @@ class Engine:
             self.transfers.pop(t.id, None)
             self.emit()
             if t.task.cancelled() and t.state == "cancelled":
+                self.discard(self._settle(t.id, keep=False))
+                self._due["sweep"] = time.monotonic()
                 self._refused[path] = time.time() + 20  # the mount retries once; refuse that retry
                 self.log(f"Cancelled {path}.")
                 raise Cancelled("This upload was cancelled.") from None
@@ -805,13 +852,16 @@ class Engine:
             t.state, t.error = "failed", str(e) or type(e).__name__
             self.fail(f"Upload failed for {path}", e)
             raise
-        del self.transfers[t.id]
         size = sum(p["n"] for p in parts)
         try:
             node = self.manifest.put(path, size, parts, mtime)
         except Exception:
-            self.discard(parts)
+            self.discard(self._settle(t.id, keep=False))
             raise
+        finally:
+            del self.transfers[t.id]
+        self._settle(t.id, keep=False)
+        self.cargo.index.add(parts)
         self._inspect(node, path, bytes(head), replaced=there is not None and node.id == there.id)
         secs = max(time.time() - t.started, 0.01)
         self.log(f"Stored {path} ({size / 1048576:.1f} MB, {size / 1048576 / secs:.1f} MB/s).")
@@ -941,7 +991,7 @@ class Engine:
             ok = False
         if ok is not None:
             seen = self.manifest.local("checked", {})
-            seen[f"{part['c']}:{part['m']}"] = time.time()
+            seen[_mark(part)] = time.time()
             self.manifest.set_local("checked", seen)
         if ok is False:
             for n in users:
@@ -958,19 +1008,18 @@ class Engine:
         self.manifest.set_local("scrub", {"at": now, "left": left})
         if not daily or self._needs_attention():
             return
-        users: dict[tuple, list] = {}
-        parts: dict[tuple, dict] = {}
+        users: dict[str, list] = {}
+        parts: dict[str, dict] = {}
         for n in self.manifest.files():
             for p in n.parts:
-                if "h" in p or "s" in p:
-                    users.setdefault(ref(p), []).append(n)
-                    parts[ref(p)] = p
+                if "h" in p or "s" in p or "b" in p:
+                    users.setdefault(_mark(p), []).append(n)
+                    parts[_mark(p)] = p
         seen = self.manifest.local("checked", {})
-        names = {r: f"{r[0]}:{r[1]}" for r in parts}
-        seen = {k: v for k, v in seen.items() if k in set(names.values())}
+        seen = {k: v for k, v in seen.items() if k in parts}
         self.manifest.set_local("checked", seen)
-        for r in sorted(parts, key=lambda r: (seen.get(names[r], 0), r)):
-            if parts[r]["n"] > left or seen.get(names[r], 0) > now - 86400:
+        for r in sorted(parts, key=lambda r: (seen.get(r, 0), r)):
+            if parts[r]["n"] > left or seen.get(r, 0) > now - 86400:
                 break  # a big part waits until enough allowance has built up
             await self._verify_part(parts[r], users[r])
             left -= parts[r]["n"]
@@ -1052,6 +1101,7 @@ class Engine:
             "import_time": lambda v: datetime.strptime(v, "%H:%M").strftime("%H:%M"),
             "lock_minutes": lambda v: min(1440, max(0, int(v))), "lock_with_screen": bool,
             "list_backups": lambda v: min(365, max(0, int(v))), "backup_minutes": lambda v: min(1440, max(1, int(v))),
+            "part_mb": lambda v: min(1900, max(16, int(v))), "share_blocks": bool,
             "theme": lambda v: safe_name(str(v))[:20], "cache_dir": lambda v: _folder(v),
             "mount_dir": lambda v: str(Path(v).expanduser().absolute()) if v else None,
         }
@@ -1074,9 +1124,16 @@ class Engine:
             self.cache.limit = clean["read_cache_mb"] << 20
             self.cache.shrink()
         self._set_limits()
+        if self.cargo:
+            self.cargo.part_size = self.config["part_mb"] << 20
         if remount:
             self.spawn(self.drive.mount(), "Could not mount the drive")
         self.emit()
+
+
+def _mark(part: dict) -> str:
+    """Names a stretch of a message in the record of checks."""
+    return f"{part['c']}:{part['m']}" + (f":{part['at']}:{part['n']}" if "at" in part else "")
 
 
 def _one_of(v, allowed):

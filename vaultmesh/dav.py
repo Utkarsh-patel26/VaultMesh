@@ -1,5 +1,6 @@
 """The WebDAV endpoint rclone talks to. Localhost only, bearer token required."""
 
+import hashlib
 import hmac
 import mimetypes
 import uuid
@@ -12,7 +13,7 @@ from aiohttp import web
 from .cargo import Locked
 from .carrier import Gone
 from .engine import Cancelled, Engine
-from .manifest import ROOT, ManifestError, Node, upload_id
+from .manifest import ROOT, ManifestError, Node, content
 
 CAPACITY = 1 << 50  # what Explorer shows as the size of the drive
 METHODS = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, MOVE, COPY, LOCK, UNLOCK"
@@ -21,7 +22,7 @@ ET.register_namespace("D", "DAV:")
 
 
 def etag(n: Node) -> str:
-    return '"' + (f"{upload_id(n.parts[0])}-{len(n.parts)}-{n.size}" if n.parts else "empty") + '"'
+    return f'"{hashlib.sha256(repr(content(n)).encode()).hexdigest()[:24]}-{n.size}"' if n.parts else '"empty"'
 
 
 def status_of(e: Exception) -> int:

@@ -3,18 +3,24 @@
 import asyncio
 import errno
 import hashlib
+import json
 import os
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 
+from . import chunks, sealing
 from .carrier import MARK, Carrier
-from .sealing import BLOCK, PAYLOAD, Opener, Sealer, Tampered, b64, key_id, padded_size, sealed_size, unb64
+from .sealing import BLOCK, PAYLOAD, Opener, Sealer, Tampered, b64, key_id, unb64
 
 PART = int(os.environ.get("VAULTMESH_PART_MB", 1900)) * 1024 * 1024
 READ_AHEAD = 5
 MEMORY_BLOCKS = 64
+GROWN = 4                    # expanded blocks kept in memory
+EVEN_FROM = 2 << 30          # such files are replaced rather than edited, and small blocks would make long lists
+EVEN_KINDS = set("mp4 mkv avi mov wmv flv webm m4v 3gp ts m2ts mpg mpeg vob mp3 flac aac ogg opus m4a wma jpg jpeg png gif "
+                 "webp heic heif zip rar 7z gz tgz bz2 xz zst cab apk".split())
 
 
 class Locked(Exception):
@@ -145,70 +151,103 @@ class Cargo:
         self.up, self.down = Throttle(), Throttle()
         self.offline = None  # files kept on this computer, see offline.py
         self.reachable = lambda: True
+        self.part_size = 0            # largest message, 0: PART
+        self.index = chunks.Index()
+        self._grown: OrderedDict[tuple, bytes] = OrderedDict()
 
     # ------------------------------------------------------------ out
 
     async def stow(self, source: AsyncIterator[bytes], total: int | None, path: str, chat: str, seal: bool,
-                   progress: Callable[[int], None] = lambda n: None, part_size: int = 0) -> list[dict]:
-        """Send a stream. Returns the parts to record, or raises and leaves nothing behind."""
-        part_size = part_size or PART
+                   progress: Callable[[int], None] = lambda n: None, *, mtime: float = 0, share: bool = True,
+                   held: set | None = None, landed: Callable[[list[dict]], None] = lambda parts: None) -> list[dict]:
+        """Send a stream and return the parts to record. Blocks that are stored already are not sent again; the messages
+        they are in go to `held`, which must keep them from being deleted until the parts are recorded. `landed` hears
+        about every message that arrived, so they can be used or removed if the rest fails."""
         master = self.master() if seal else None
         if seal and master is None:
             raise Locked("Unlock the vault before uploading.")
-        intake, parts, sent = Intake(source), [], 0
-        count = None if total is None else max(1, -(-total // part_size))
-        name = path.rsplit("/", 1)[-1]
-        try:
-            while (total is None and await intake.more()) or (total is not None and sent < total):
-                i = len(parts) + 1
-                size = None if total is None else min(part_size, total - sent)
-                many = i > 1 or (count or 1) > 1
-                note = f"{path}\npart {i}{f'/{count}' if count else ''} {MARK}" if many else f"{path} {MARK}"
-                base = sent
-                taken, digest = [0], hashlib.sha256()
+        key, limit, held = key_id(master) if master else "", min(self.part_size or PART, PART), set() if held is None else held
+        even = total is not None and total >= EVEN_FROM or path.rsplit(".", 1)[-1].lower() in EVEN_KINDS
+        blocks = chunks.cut(source, even, limit)
+        pieces: list[tuple[dict, int, bytes, int, int]] = []  # what the file is made of, in order
+        sent: list[dict] = []
+        here: dict[tuple, tuple] = {}
+        got = saved = 0
 
-                async def plain(taken=taken, digest=digest) -> AsyncIterator[bytes]:
-                    async for c in intake.take(part_size):
-                        await self.up.wait(len(c))
-                        taken[0] += len(c)
-                        digest.update(c)
-                        yield c
+        async def unknown() -> tuple[bytes, int, bytes] | None:
+            """The next block that has to be sent: its fingerprint, size and what is stored of it."""
+            nonlocal got, saved
+            async for data in blocks:
+                got += len(data)
+                h = await asyncio.to_thread(chunks.digest, data)
+                old = share and self.index.find(h, len(data), chat, key)
+                if old:
+                    held.add((old[0]["c"], old[0]["m"]))
+                elif master:  # unsealed files stay whole, so they open in any Telegram app
+                    old = here.get((h, len(data)))
+                if old:
+                    pieces.append(old)
+                    saved += len(data)
+                    progress(min(got, saved + sum(m["w"] for m in sent)))
+                    continue
+                return h, len(data), await asyncio.to_thread(chunks.shrink, data) if master and not even else data
+            if total is not None and got != total:
+                raise OSError(f"Upload stopped at {got} of {total} bytes")
+            return None
 
-                part = {"u": uuid.uuid4().hex[:12], "c": chat, "o": 1}
+        nxt = await unknown()
+        while nxt:
+            msg = {"u": uuid.uuid4().hex[:12], "c": chat, "m": 0, "o": 1, "w": 0}
+            sealer = Sealer(master) if master else None
+            if sealer:
+                msg |= {"s": b64(sealer.salt), "k": key}
+            end_ = {"recipe": False}
+
+            async def plain(msg=msg, end=end_) -> AsyncIterator[bytes]:
+                nonlocal nxt
+                while nxt:
+                    h, size, data = nxt
+                    if msg["w"] and msg["w"] + len(data) > limit:
+                        return
+                    piece = (msg, msg["w"], h, size, len(data))
+                    pieces.append(piece)
+                    here[h, size] = piece
+                    msg["w"] += len(data)
+                    for i in range(0, len(data), BLOCK):
+                        await self.up.wait(min(BLOCK, len(data) - i))
+                        yield data[i:i + BLOCK]
+                    nxt = await unknown()
+                if master or any(p[0] is not msg for p in pieces):
+                    end["recipe"] = True
+                    tail = chunks.recipe({"path": path, "mtime": mtime, "size": got, "parts": chunks.join(pieces)})
+                    msg["w"] += len(tail)
+                    yield tail
+
+            async def frames(sealer=sealer, plain=plain) -> AsyncIterator[bytes]:
+                async for c in plain():
+                    for f in sealer.feed(c):
+                        yield f
+                for f in sealer.finish():
+                    yield f
+
+            def note(msg=msg, end=end_, i=len(sent) + 1) -> str:
                 if master:
-                    sealer = Sealer(master)
+                    about = {"s": msg["s"], "w": f"{msg['w']:012}", "r": int(end["recipe"]), "u": msg["u"]}
+                    return f"{sealing.seal_note(master, json.dumps(about).encode())} {MARK}"
+                return f"{path[-700:]}\npart {i}{f'/{i}' if nxt is None else ''}{' list' if end["recipe"] else ''}, {msg['w']} bytes, {mtime:.0f} {MARK}"
 
-                    async def frames(sealer=sealer, plain=plain) -> AsyncIterator[bytes]:
-                        async for c in plain():
-                            for f in sealer.feed(c):
-                                yield f
-                        for f in sealer.finish():
-                            yield f
-
-                    stored = None if size is None else padded_size(sealed_size(size))
-                    part |= {"s": b64(sealer.salt), "k": key_id(master)}
-                    part["m"] = await self.carrier.put(chat, os.urandom(8).hex() + ".bin", MARK, stored, frames(),
-                                                       lambda n, b=base, t=taken: progress(b + min(n, t[0])))
-                else:
-                    label = f"{name}.{i:03}" if many else name
-                    part["m"] = await self.carrier.put(chat, label, note, size, plain(),
-                                                       lambda n, b=base: progress(b + n))
-                part["n"], part["h"] = taken[0], digest.hexdigest()[:32]
-                parts.append(part)
-                sent += taken[0]
-                if size is not None and taken[0] != size:
-                    raise OSError(f"Upload stopped at {sent} of {total} bytes")
-            return parts
-        except BaseException:
-            if parts:
-                await asyncio.shield(self._discard(parts))
-            raise
-
-    async def _discard(self, parts: list[dict]) -> None:
-        try:
-            await self.carrier.delete(parts[0]["c"], [p["m"] for p in parts])
-        except Exception:  # noqa: BLE001 - the original failure matters more; `vaultmesh check` finds leftovers
-            pass
+            name = os.urandom(8).hex() + ".bin" if master else path.rsplit("/", 1)[-1] + (f".{len(sent) + 1:03}" if sent else "")
+            base = saved + sum(m["w"] for m in sent)
+            msg["m"] = await self.carrier.put(chat, name, note, None, frames() if master else plain(),
+                                              lambda n, b=base: progress(min(got, b + n)))
+            sent.append(msg)
+            landed(chunks.join([p for p in pieces if p[0] is msg]))
+        if held:  # another computer may have deleted them while this upload ran
+            alive = await self.carrier.exists(chat, [m for _, m in held])
+            if lost := {r for r in held if r[1] not in alive}:
+                self.index.drop(lost)
+                raise OSError("Something this file shares with another was deleted meanwhile. Upload it again.")
+        return chunks.join(pieces)
 
     # ------------------------------------------------------------ in
 
@@ -239,77 +278,144 @@ class Cargo:
         for t in [*self._warming, *self._fetching.values()]:
             t.cancel()
 
-    async def verify(self, part: dict) -> bool | None:
-        """Download a part and check it against its fingerprint and seal, without the cache.
-        None means there is nothing to compare with: an import, or a seal this computer has no key for."""
-        opener, unit = None, BLOCK
-        if "s" in part:
-            master = self.master()
-            if master is None or key_id(master) != part["k"]:
-                return None
-            opener, unit = Opener(master, unb64(part["s"]), part["n"]), PAYLOAD
-        elif "h" not in part:
+    def _opener(self, part: dict) -> Opener | None:
+        if "s" not in part:
             return None
-        digest, got = hashlib.sha256(), 0
-        for i in range((part["n"] - 1) // unit + 1):
-            await self.down.wait(BLOCK)
-            data = await self.carrier.block(part["c"], part["m"], i)
-            if opener:
-                try:
-                    data = opener.open(i, data)
-                except Tampered:
-                    return False
-            digest.update(data)
-            got += len(data)
-        return got == part["n"] and ("h" not in part or digest.hexdigest()[:32] == part["h"])
+        master = self.master()
+        if master is None or key_id(master) != part["k"]:
+            raise Locked("This file is sealed. Unlock the vault to open it.")
+        return Opener(master, unb64(part["s"]), chunks.whole(part))
 
-    def warm(self, parts: list[dict], start: int, end: int) -> None:
-        """Begin downloading a range somebody is about to read. Errors surface when they do."""
-        at = 0
+    @staticmethod
+    def _spans(p: dict, lo: int, hi: int) -> Iterator[tuple[int, int, tuple | None]]:
+        """Where bytes [lo, hi) of a part are in its message. Compressed blocks come whole, with
+        (size, first wanted, last wanted) to cut them after expanding."""
+        if "b" not in p:
+            yield lo, hi, None
+            return
+        at, pos, run = p["at"], 0, None
+        for _, size, stored in chunks.rows(p):
+            a, b = max(lo, pos) - pos, min(hi, pos + size) - pos
+            if a < b and stored == size:
+                run = (run[0] if run else at + a, at + b)
+            elif a < b:
+                if run:
+                    yield *run, None
+                    run = None
+                yield at, at + stored, (size, a, b)
+            pos, at = pos + size, at + stored
+        if run:
+            yield *run, None
+
+    def _plan(self, parts: list[dict], start: int, end: int) -> list[tuple]:
+        """Every transfer unit needed for bytes [start, end): (part, unit size, index, from, to, compressed block)."""
+        plan, at = [], 0
         for p in parts:
             unit = PAYLOAD if "s" in p else BLOCK
             lo, hi = max(start, at) - at, min(end, at + p["n"]) - at
-            for i in range(lo // unit, (hi - 1) // unit + 1) if lo < hi else ():
-                key = (p["c"], p["m"], i)
-                if key not in self._fetching and not self.cache.has(key):
-                    t = asyncio.create_task(self._block(p, i, (p["n"] - 1) // unit))
-                    self._warming.add(t)
-                    t.add_done_callback(lambda t: (self._warming.discard(t), t.cancelled() or t.exception()))
+            if lo < hi:
+                for a, b, packed in self._spans(p, lo, hi):
+                    plan += [(p, unit, i, a, b, packed) for i in range(a // unit, (b - 1) // unit + 1)]
             at += p["n"]
+        return plan
+
+    async def _message(self, part: dict, start: int, end: int) -> AsyncIterator[bytes]:
+        """Bytes of a message straight from Telegram, unsealed, without the cache."""
+        opener, unit = self._opener(part), PAYLOAD if "s" in part else BLOCK
+        for i in range(start // unit, (end - 1) // unit + 1):
+            await self.down.wait(BLOCK)
+            data = await self.carrier.block(part["c"], part["m"], i)
+            if opener:
+                data = opener.open(i, data)
+            yield data[max(0, start - i * unit): end - i * unit]
+
+    async def verify(self, part: dict) -> bool | None:
+        """Download a part and check it against its fingerprints and seal, without the cache.
+        None means there is nothing to compare with: an import, or a seal this computer has no key for."""
+        if "s" not in part and "h" not in part and "b" not in part:
+            return None
+        try:
+            if "b" in part:
+                table, buf = list(chunks.rows(part)), bytearray()
+                stored = sum(r[2] for r in table)
+                source = self._message(part, part["at"], part["at"] + stored)
+                for h, size, n in table:
+                    while len(buf) < n:
+                        if (more := await anext(source, None)) is None:
+                            return False
+                        buf += more
+                    data = bytes(buf[:n])
+                    del buf[:n]
+                    if chunks.digest(data if n == size else chunks.grow(data, size)) != h:
+                        return False
+                return True
+            digest, got = hashlib.sha256(), 0
+            async for data in self._message(part, 0, part["n"]):
+                digest.update(data)
+                got += len(data)
+            return got == part["n"] and ("h" not in part or digest.hexdigest()[:32] == part["h"])
+        except Locked:
+            return None
+        except Tampered:
+            return False
+        except OSError as e:
+            if str(e) == chunks.DAMAGED:
+                return False
+            raise
+
+    def warm(self, parts: list[dict], start: int, end: int) -> None:
+        """Begin downloading a range somebody is about to read. Errors surface when they do."""
+        for p, unit, i, *_ in self._plan(parts, start, end):
+            key = (p["c"], p["m"], i)
+            if key not in self._fetching and not self.cache.has(key):
+                t = asyncio.create_task(self._block(p, i, (chunks.whole(p) - 1) // unit))
+                self._warming.add(t)
+                t.add_done_callback(lambda t: (self._warming.discard(t), t.cancelled() or t.exception()))
 
     async def fetch(self, parts: list[dict], start: int, end: int) -> AsyncIterator[bytes]:
         """Yield bytes [start, end). Read-ahead starts small, so peeking at a header stays cheap."""
-        plan, at = [], 0
-        for p in parts:
-            opener, unit = None, BLOCK
-            if "s" in p:
-                master = self.master()
-                if master is None or key_id(master) != p["k"]:
-                    raise Locked("This file is sealed. Unlock the vault to open it.")
-                opener, unit = Opener(master, unb64(p["s"]), p["n"]), PAYLOAD
-            lo, hi = max(start, at) - at, min(end, at + p["n"]) - at
-            if lo < hi:
-                plan += [(p, opener, unit, i, lo, hi) for i in range(lo // unit, (hi - 1) // unit + 1)]
-            at += p["n"]
+        plan = self._plan(parts, start, end)
+        openers: dict[tuple, Opener | None] = {}
+        for p, *_ in plan:
+            if (p["c"], p["m"]) not in openers:
+                openers[p["c"], p["m"]] = self._opener(p)
         ahead: list[asyncio.Task] = []
         nxt = served = 0
+        pack = bytearray()
         try:
             while served < len(plan):
+                p, unit, i, lo, hi, packed = plan[served]
+                known = (p["c"], p["m"], lo)
+                if packed and not pack and not ahead and known in self._grown:  # small reads come one after another
+                    self._grown.move_to_end(known)
+                    yield self._grown[known][packed[1]:packed[2]]
+                    while served < len(plan) and plan[served][0] is p and plan[served][3] == lo:
+                        served += 1
+                    nxt = served
+                    continue
                 window = 1 if served < 2 else READ_AHEAD
                 while nxt < len(plan) and nxt < served + window:
-                    p, _, unit, i, _, _ = plan[nxt]
-                    ahead.append(asyncio.create_task(self._block(p, i, (p["n"] - 1) // unit)))
+                    q, u, j, *_ = plan[nxt]
+                    ahead.append(asyncio.create_task(self._block(q, j, (chunks.whole(q) - 1) // u)))
                     nxt += 1
-                p, opener, unit, i, lo, hi = plan[served]
                 data = await ahead.pop(0)
-                if opener:
+                if opener := openers[p["c"], p["m"]]:
                     data = opener.open(i, data)
                 want = min(hi, (i + 1) * unit) - max(lo, i * unit)
                 out = data[max(0, lo - i * unit): hi - i * unit]
                 if len(out) != want:
                     raise OSError("Telegram returned less data than expected")
                 served += 1
-                yield out
+                if packed is None:
+                    yield out
+                    continue
+                pack += out
+                if len(pack) == hi - lo:
+                    whole = self._grown[known] = await asyncio.to_thread(chunks.grow, bytes(pack), packed[0])
+                    while len(self._grown) > GROWN:
+                        self._grown.popitem(last=False)
+                    pack.clear()
+                    yield whole[packed[1]:packed[2]]
         finally:
             for t in ahead:
                 t.cancel()

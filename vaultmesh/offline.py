@@ -6,6 +6,7 @@ import hashlib
 import shutil
 from pathlib import Path
 
+from .chunks import digest, rows, whole
 from .manifest import Manifest, Node
 from .sealing import BLOCK, PAYLOAD
 
@@ -18,7 +19,7 @@ def _name(part: dict) -> str:
 
 
 def _blocks(part: dict) -> int:
-    return (part["n"] - 1) // (PAYLOAD if "s" in part else BLOCK) + 1
+    return (whole(part) - 1) // (PAYLOAD if "s" in part else BLOCK) + 1
 
 
 class Offline:
@@ -83,7 +84,7 @@ class Offline:
                     self._ready.pop(f.name, None)
                     f.unlink(missing_ok=True)
             missing = [w for name, w in wanted.items() if name not in self._ready]
-            total, done = sum(p["n"] for p, _ in missing), 0
+            total, done = sum(whole(p) for p, _ in missing), 0
             if not missing or self.e.offline:
                 return
             self.root.mkdir(parents=True, exist_ok=True)
@@ -93,7 +94,7 @@ class Offline:
                 for part, title in missing:
                     self.busy = {"name": title, "done": done, "total": total}
                     await self._fetch(part, done)
-                    done += part["n"]
+                    done += whole(part)
             finally:
                 self.busy = None
                 self.e.revision += 1  # the list shows what is here
@@ -120,7 +121,7 @@ class Offline:
                 if self.busy:
                     self.busy["done"] = min(base + at * BLOCK, self.busy["total"])
                     self.e.emit()
-        if "h" in part and "s" not in part and await asyncio.to_thread(_digest, tmp) != part["h"]:
+        if "s" not in part and not await asyncio.to_thread(_intact, tmp, part):
             tmp.unlink()
             raise OSError("A downloaded file did not match its fingerprint. It will be fetched again.")
         tmp.replace(self.root / _name(part))
@@ -139,6 +140,9 @@ class Offline:
         await self.tend()
 
 
-def _digest(path: Path) -> str:
+def _intact(path: Path, part: dict) -> bool:
     with open(path, "rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()[:32]
+        if "b" in part:  # never compressed when unsealed
+            f.seek(part["at"])
+            return all(digest(f.read(n)) == h for h, n, _ in rows(part))
+        return "h" not in part or hashlib.file_digest(f, "sha256").hexdigest()[:32] == part["h"]

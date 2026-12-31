@@ -6,7 +6,7 @@ import time
 from collections import defaultdict
 
 from .carrier import MARK, Gone
-from .manifest import ROOT, Manifest, Node, fixed_id, safe_name
+from .manifest import ROOT, Manifest, Node, fixed_id, ref, safe_name
 
 IMPORTS = "/Telegram"
 CATEGORIES = {
@@ -105,26 +105,25 @@ class Harbor:
 
     async def _gather(self, fid: str, chat: str) -> None:
         """Files moved into a channel folder are forwarded to its channel; nothing is uploaded again."""
-        away = defaultdict(list)
+        away: dict[str, dict[int, set]] = defaultdict(lambda: defaultdict(set))  # chat -> message -> files using it
         for n in self.m.subtree(self.m.by_id(fid)):
-            for i, p in enumerate(n.parts):
+            for p in n.parts:
                 if p["c"] != chat and p.get("o"):
-                    away[p["c"]].append((n.id, i, p))
-        for src, items in away.items():
+                    away[p["c"]][p["m"]].add(n.id)
+        for src, users in away.items():
+            items = list(users.items())
             for k in range(0, len(items), 100):
                 batch = items[k:k + 100]
-                new = await self.e.carrier.forward(src, [p["m"] for *_, p in batch], chat)
-                for (nid, i, p), msg in zip(batch, new, strict=True):
-                    moved = p | {"c": chat, "m": msg}
-                    node = self.m.by_id(nid)
+                new = await self.e.carrier.forward(src, [m for m, _ in batch], chat)
+                for (was, nodes), msg in zip(batch, new, strict=True):
                     if msg is None:
                         continue
-                    if node and i < len(node.parts) and node.parts[i] == p:
-                        after = [*node.parts[:i], moved, *node.parts[i + 1:]]
-                        if self.m.set_parts(nid, node.parts, after):
-                            self.e.discard([p], delay=600)
-                            continue
-                    self.e.discard([moved])
+                    here, there, used = {"c": src, "m": was, "o": 1}, {"c": chat, "m": msg, "o": 1}, False
+                    for nid in nodes:
+                        node = self.m.by_id(nid)
+                        after = [p | there if ref(p) == ref(here) else p for p in node.parts] if node else []
+                        used |= bool(node) and after != node.parts and self.m.set_parts(nid, node.parts, after)
+                    self.e.discard([here] if used else [there], delay=600 if used else 0)
 
     async def _arrivals(self, fid: str, link: dict) -> None:
         """Files sent to the channel from a phone appear in the folder."""
@@ -200,6 +199,7 @@ class Harbor:
                 self.e.log(f"{len(missing)} of {len(ids)} stored messages look missing in one chat. "
                            "Nothing was removed from the drive; check that chat on Telegram.")
                 continue
+            self.e.cargo.index.drop({(chat, m) for m in missing})
             for nid in {n for m in missing for n in msgs[m]}:
                 node = self.m.by_id(nid)
                 if node and not node.dead and any(p["c"] == chat and p["m"] in missing for p in node.parts):

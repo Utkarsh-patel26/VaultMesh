@@ -170,6 +170,26 @@ class Opener:
             raise Tampered("Stored data failed its integrity check.") from None
 
 
+# ---------------------------------------------------------------- notes (captions of sealed messages)
+
+def _note_key(master: bytes) -> AESGCM:
+    return AESGCM(HKDF(hashes.SHA256(), 32, None, b"vaultmesh/note/1").derive(master))
+
+
+def seal_note(master: bytes, data: bytes) -> str:
+    nonce = os.urandom(12)
+    return b64(nonce + _note_key(master).encrypt(nonce, data, None))
+
+
+def open_note(master: bytes, text: str) -> bytes | None:
+    """None when it is not a note of this key."""
+    try:
+        raw = base64.b64decode(text, validate=True)
+        return _note_key(master).decrypt(raw[:12], raw[12:], None)
+    except (InvalidTag, ValueError):
+        return None
+
+
 # ---------------------------------------------------------------- small blobs (manifest snapshots)
 
 def seal_blob(master: bytes, data: bytes) -> bytes:

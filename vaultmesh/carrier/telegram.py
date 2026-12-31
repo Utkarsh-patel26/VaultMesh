@@ -351,9 +351,10 @@ class TelegramCarrier:
             self._lane_timer = asyncio.get_running_loop().call_later(LANE_IDLE, self._rest_lanes)
         if size is not None and received != size:
             raise OSError(f"Upload stopped at {received} of {size} bytes")
+        text = caption() if callable(caption) else caption
         handle = types.InputFileBig(file_id, count, name) if big else types.InputFile(file_id, count, name, "")
         msg = await self._call(lambda: self.client.send_file(
-            peer, handle, caption=caption[:1000], parse_mode=None, force_document=True, silent=True,
+            peer, handle, caption=text[:1000], parse_mode=None, force_document=True, silent=True,
             attributes=[types.DocumentAttributeFilename(name)]))
         self._remember(chat, msg)
         return msg.id

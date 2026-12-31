@@ -46,7 +46,7 @@ class LocalCarrier:
                         progress(sent)
             if size is not None and sent != size:
                 raise OSError(f"Upload stopped at {sent} of {size} bytes")
-            meta = {"name": name, "caption": caption, "date": time.time()}
+            meta = {"name": name, "caption": caption() if callable(caption) else caption, "date": time.time()}
             (self.root / chat / f"{i}.json").write_text(json.dumps(meta), "utf-8")
             tmp.replace(self.root / chat / f"{i}.bin")
         finally:

@@ -149,6 +149,7 @@ async def test_scrub_stays_within_its_allowance_and_rotates(boat):
 
 async def test_duplicates_are_merged_and_the_spare_is_deleted(boat):
     e = await boat()
+    e.config.update(share_blocks=False)  # as files were stored before blocks were shared
     data = R.randbytes(50_000)
     a, b = await put(e, "/a.bin", data), await put(e, "/x/b.bin", data)
     e.manifest.copy("/x/b.bin", "/clone.bin")
@@ -165,6 +166,7 @@ async def test_duplicates_are_merged_and_the_spare_is_deleted(boat):
 
 async def test_a_damaged_copy_is_never_kept_as_the_only_one(boat):
     e = await boat()
+    e.config.update(share_blocks=False)
     data = R.randbytes(50_000)
     nodes = [await put(e, p, data) for p in ("/a.bin", "/b.bin")]
     keep = e.manifest.duplicates()[0][0]

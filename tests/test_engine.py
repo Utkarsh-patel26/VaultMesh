@@ -25,7 +25,7 @@ async def test_store_split_and_read_any_range(boat, monkeypatch, sealed, known):
     if sealed:
         await e.vault_create("long enough")
     n = await put(e, "/a/b/big.bin", BIG, known)
-    assert len(n.parts) == 3 and n.size == len(BIG)
+    assert len(n.parts) in (3, 4) and n.size == len(BIG)  # blocks are not divided between messages
     e.cache.clear()
     assert await read(e, "/a/b/big.bin") == BIG
     r = random.Random(2)
@@ -57,7 +57,7 @@ async def test_empty_file_and_overwrite_and_trash(boat):
     assert await read(e, "/x (2).txt") == b"one"
 
 
-async def test_interrupted_upload_leaves_nothing(boat, monkeypatch):
+async def test_interrupted_upload_is_not_listed(boat, monkeypatch):
     monkeypatch.setattr(cargo, "PART", 1_000_000)
     e = await boat()
 
@@ -69,7 +69,7 @@ async def test_interrupted_upload_leaves_nothing(boat, monkeypatch):
     with pytest.raises(OSError):
         await e.receive("/f", stream(BIG[:100]), len(BIG))
     assert e.manifest.find("/f") is None
-    assert not list((e.carrier.root / "hold").glob("*.bin"))
+    assert len(list((e.carrier.root / "hold").glob("*.bin"))) == 2  # kept a day for the next try, see test_blocks.py
     assert [t.state for t in e.transfers.values()] == ["failed"]
     await put(e, "/f")
     assert not e.transfers

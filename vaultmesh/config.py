@@ -19,6 +19,7 @@ DEFAULTS = {
     "start_hidden": False, "theme": "harbor", "privacy": False, "read_only": False,
     "up_limit_kb": 0, "down_limit_kb": 0, "scrub_mb_day": 100,
     "lock_minutes": 0, "lock_with_screen": False, "list_backups": 30, "backups": [], "backup_minutes": 15,
+    "part_mb": 512, "share_blocks": True,
 }
 
 
