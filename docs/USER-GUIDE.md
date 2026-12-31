@@ -120,6 +120,10 @@ The *preview cache on disk* is off by default. Turning it on makes icons and vid
 
 Closing the window leaves VaultMesh in the tray and the drive mounted. Quit from the tray icon or Settings.
 
+### Drives for single folders
+
+In Settings, *Drive*, *Add one*: a folder gets a letter of its own. It follows the folder when you rename it. Removing the drive keeps the files.
+
 ## Vault
 
 Settings, Vault, *Create vault*. From then on uploads are sealed: Telegram stores scrambled bytes under random
@@ -130,6 +134,17 @@ names, sizes are rounded, and the saved file list is sealed too. Files uploaded 
 - Changing the passphrase does not re-upload anything.
 - Sealed files do not open in the Telegram app.
 - Channels created for folders get random names while a vault exists.
+
+### Quicker ways in
+
+In Safety, *Vault lock*: Windows Hello opens the vault on this computer, a security key such as a YubiKey on every computer. Keep the passphrase.
+After *Replace the vault key* both have to be set up again.
+
+### A passphrase for one folder
+
+Select a folder and choose *Give it a passphrase*. Its files are sealed with a key of their own in the background and open only after the
+passphrase. Write down the recovery key. The folder locks when VaultMesh closes, with *Lock it*, together with the vault, or after 30 minutes unused.
+Names and sizes stay visible. Copies made of the files before are not changed.
 
 ## Health and protection
 
@@ -152,6 +167,21 @@ are deleted from Telegram for good, unless a copy still uses them. VaultMesh onl
 Sign in to the same account. Changes appear within about a minute; *Sync now* is immediate. If two computers
 make conflicting changes, both files are kept, one named `(conflict ...)`. If both replace the same file, the
 newer one wins and the other is in the trash.
+
+### Synced folders
+
+In Safety, *Sync folders*: a folder here and one on the drive stay the same in both directions. *Folders* chooses what this computer takes part in.
+If a file changed on both sides, both versions are shown and you choose. Removed files stay in the hidden folder `.vaultmesh-removed` for 30 days.
+
+### Near you
+
+In Settings, on every computer: *Work with my other computers on this network*. Then they fetch files from each other when one has them offline, and you
+can send text and files directly. *Watch together* in a film lets another computer join; it follows play, pause and position.
+
+## Several storages
+
+In Settings, *Storages*: add a disk, a network folder or a cloud set up in rclone next to Telegram. New files of a folder can go there, everything can be
+kept twice, or spread in pieces so that one lost storage does no harm. *Repair* puts back what is missing.
 
 ## Folders as channels
 

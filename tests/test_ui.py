@@ -655,3 +655,18 @@ async def test_a_folder_passphrase_and_windows_hello(page, monkeypatch):
     await shot(page, "vault-locked")
     await page.click("text=Use Windows Hello")
     await page.wait_for_selector("text=Unlock your vault", state="detached")
+
+
+async def test_hindi(page):
+    await page.engine.receive("/Settings", stream(b"x"), 1)  # a file with the name of a button
+    await page.keyboard.press("4")
+    await page.select_option("label:has-text('Language') select", "hi")
+    await page.wait_for_selector("nav >> text=सेटिंग")
+    await page.wait_for_selector(".item >> text=Settings")
+    await holds(page, "document.documentElement.lang === 'hi'")
+    await shot(page, "hindi-files")
+    await page.keyboard.press("7")
+    await page.wait_for_selector("h1:text('सिंक')")
+    await shot(page, "hindi-safety")
+    left = await page.evaluate("[...document.querySelectorAll('h1,h2,button')].map((x) => x.textContent).filter((x) => /^[A-Za-z ]{6,}$/.test(x))")
+    assert len(left) < 8, left

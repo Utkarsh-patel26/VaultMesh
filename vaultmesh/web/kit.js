@@ -1,8 +1,12 @@
 // Building blocks every part of the interface uses.
 
+import { t } from "./words.js";
+
 // ---------------------------------------------------------------- small helpers
 
 export const $ = (s) => document.querySelector(s);
+
+const SAID = new Set(["title", "placeholder", "alt", "aria-label"]);
 
 /** h("button.main", {onclick}, "Save") */
 export function h(tag, props, ...kids) {
@@ -10,14 +14,15 @@ export function h(tag, props, ...kids) {
   const el = document.createElement(name);
   if (classes.length) el.className = classes.join(" ");
   if (props && (typeof props !== "object" || props instanceof Node || Array.isArray(props))) { kids.unshift(props); props = null; }
-  for (const [k, v] of Object.entries(props || {})) {
+  for (const [k, given] of Object.entries(props || {})) {
+    const v = SAID.has(k) ? t(given) : given;
     if (v === undefined || v === null || v === false) continue;
     if (k.startsWith("--")) el.style.setProperty(k, v);
     else if (k === "class") el.className += " " + v;
     else if (k in el && k !== "list") el[k] = v;
     else el.setAttribute(k, v === true ? "" : v);
   }
-  el.append(...kids.flat(3).filter((x) => x !== null && x !== undefined && x !== false));
+  el.append(...kids.flat(3).filter((x) => x !== null && x !== undefined && x !== false).map(t));
   return el;
 }
 
@@ -34,7 +39,10 @@ export function when(t) {
   return d.toLocaleDateString([], { day: "numeric", month: "short", ...(d.getFullYear() !== now.getFullYear() && { year: "numeric" }) });
 }
 
-export const count = (n, one, many = one + "s") => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+export const count = (n, one, many = one + "s") => {
+  const word = n === 1 ? one : many;
+  return `${n.toLocaleString()} ${t(word) === word ? t(one) === one ? word : t(one) : t(word)}`;
+};
 export const join = (dir, name) => (dir === "/" ? "" : dir) + "/" + name;
 export const parent = (p) => p.slice(0, p.lastIndexOf("/")) || "/";
 export const fileUrl = (p, extra = "") => `/api/file?path=${encodeURIComponent(p)}${extra}`;

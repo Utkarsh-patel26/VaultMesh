@@ -8,6 +8,7 @@ import { bindings, combo, help, keepTile, programsTile, rebuildTile, shortcutsTi
 import { folderKeys, guardOf, isShut, shut, waysIn, waysSetup } from "./keys.js";
 import { nearTile } from "./near.js";
 import { syncTile } from "./sync.js";
+import { mine, speak } from "./words.js";
 import { rescueTile, storageForm, storesTile } from "./stores.js";
 
 // ---------------------------------------------------------------- state
@@ -91,9 +92,11 @@ function receive(state) {
   draw();
 }
 
+let spoken = null;  // the words have to be there before anything is drawn
+
 function connect() {
   const ws = new WebSocket(`ws://${location.host}/api/live`);
-  ws.onmessage = (e) => receive(JSON.parse(e.data));
+  ws.onmessage = (e) => { const s = JSON.parse(e.data); spoken ??= speak(s.settings?.language); spoken.then(() => receive(s)); };
   ws.onclose = () => setTimeout(connect, 1500);
 }
 
@@ -228,6 +231,7 @@ async function fetchList(path, turn) {
   going = null;
   if (!data) return;  // the connection notice says why
   if (r.status === 404 && path !== "/") return open("/");
+  mine(...(data.rows || []).flatMap((x) => [x.name, x.path]), ...(data.path || path).split("/"));
   if (!r.ok) return toast(data.error, true);
   const moved = path !== F.path || F.seen === null;
   const names = new Set(data.rows.map((x) => x.id));
@@ -714,13 +718,15 @@ function vaultTile() {
 
 const THEMES = { harbor: "Harbor", fog: "Fog", rust: "Rust", kelp: "Kelp", aurora: "Aurora" };
 function themeTile() {
-  return region("theme", S.settings.theme, () => h("section.tile", h("div.pad", h("h1", "Colours"),
+  return region("theme", [S.settings.theme, S.settings.language], () => h("section.tile", h("div.pad", h("h1", "Colours"),
     h("div.themes", Object.entries(THEMES).map(([id, name]) => h("button", { "data-theme": id, "aria-pressed": S.settings.theme === id, onclick: () => set({ theme: id }) },
       h("span.swatch", ["photos", "videos", "documents", "programs", "signal"].map((c) => {
         const i = h("i");
         i.style.background = `var(--${c})`;
         return i;
-      })), name))))));
+      })), name))),
+    h("label.field", h("span", "Language"), select([["", "English"], ["hi", "हिन्दी"]], S.settings.language, async (x) => { if (await set({ language: x })) location.reload(); })),
+    h("p.dim", "The translation is a draft. Some messages stay English."))));
 }
 
 async function signOut() {
