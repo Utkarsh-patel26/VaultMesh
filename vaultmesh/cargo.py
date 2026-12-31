@@ -79,6 +79,9 @@ class BlockCache:
     def _name(key: tuple) -> str:
         return hashlib.sha1(":".join(map(str, key)).encode()).hexdigest()
 
+    def has(self, key: tuple) -> bool:
+        return key in self._mem or self._name(key) in self._disk
+
     def get(self, key: tuple) -> bytes | None:
         if key in self._mem:
             self._mem.move_to_end(key)
@@ -134,6 +137,7 @@ class Cargo:
     def __init__(self, carrier: Carrier, cache: BlockCache, master: Callable[[], bytes | None]):
         self.carrier, self.cache, self.master = carrier, cache, master
         self._fetching: dict[tuple, asyncio.Task] = {}
+        self._warming: set[asyncio.Task] = set()
         self.up, self.down = Throttle(), Throttle()
 
     # ------------------------------------------------------------ out
@@ -243,6 +247,20 @@ class Cargo:
             digest.update(data)
             got += len(data)
         return got == part["n"] and ("h" not in part or digest.hexdigest()[:32] == part["h"])
+
+    def warm(self, parts: list[dict], start: int, end: int) -> None:
+        """Begin downloading a range somebody is about to read. Errors surface when they do."""
+        at = 0
+        for p in parts:
+            unit = PAYLOAD if "s" in p else BLOCK
+            lo, hi = max(start, at) - at, min(end, at + p["n"]) - at
+            for i in range(lo // unit, (hi - 1) // unit + 1) if lo < hi else ():
+                key = (p["c"], p["m"], i)
+                if key not in self._fetching and not self.cache.has(key):
+                    t = asyncio.create_task(self._block(p, i, (p["n"] - 1) // unit))
+                    self._warming.add(t)
+                    t.add_done_callback(lambda t: (self._warming.discard(t), t.cancelled() or t.exception()))
+            at += p["n"]
 
     async def fetch(self, parts: list[dict], start: int, end: int) -> AsyncIterator[bytes]:
         """Yield bytes [start, end). Read-ahead starts small, so peeking at a header stays cheap."""

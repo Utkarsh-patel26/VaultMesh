@@ -55,12 +55,20 @@ become a version. Versions expire together with the trash.
 
 ## The drive
 
-Needs rclone and WinFsp; Settings, Drive offers both when they are missing. You choose the letter and the
+Needs WinFsp; Settings, Drive offers it when it is missing. Copying to disk first also needs rclone. You choose the letter and the
 name shown in Explorer. If the letter is taken, another one is used that time.
 
-**Send straight to Telegram** (default): the copy window shows the true upload speed and almost nothing is
-written to your disk. **Copy to disk first**: copies finish quickly and upload in the background, and programs
-such as Word can edit files in place. Keep originals until Transfers is empty. Queued uploads survive a restart.
+Copy and paste between it and any other folder. Files appear whole and at their full size, however many pieces
+Telegram holds. Explorer shows a size of 1 PB because Telegram states no limit.
+
+**Send straight to Telegram** (default): files use no space on this computer, and the copy window shows the true
+upload speed. A copy is finished only when Telegram has all of it, so moving a file deletes the original only then. Files up
+to 64 MB can be edited in place; copy a larger one out, change it and copy it back. If a program saves a file while
+Telegram is out of reach, a copy is kept in the `unsent` folder and Health shows a warning. **Copy to disk first**: copies finish quickly and upload in the background, and
+programs such as Word can edit files in place, but files take up disk space until they are uploaded. Keep originals
+until Transfers is empty. Queued uploads survive a restart.
+
+The *preview cache on disk* is off by default. Turning it on makes icons and video starts faster.
 
 Closing the window leaves VaultMesh in the tray and the drive mounted. Quit from the tray icon or Settings.
 

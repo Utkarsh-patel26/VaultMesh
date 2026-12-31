@@ -96,6 +96,15 @@ def run(rt: Runtime, hidden: bool) -> None:
         window.restore()
 
     def quit_(*_):
+        threading.Thread(target=leave, daemon=True).start()  # may be called from the engine's own loop
+
+    def leave():
+        going = sum(t.kind == "up" and t.state == "active" for t in list(rt.engine.transfers.values()))
+        if waiting := max(going, rt.engine.drive.unsaved()):
+            show()
+            if not window.create_confirmation_dialog("Files are still uploading", f"{waiting} file(s) are not on Telegram yet. "
+                                                     "Quitting stops them. Quit anyway?"):
+                return
         quitting.set()
         window.destroy()
 

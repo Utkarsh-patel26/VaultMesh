@@ -13,6 +13,7 @@ dependencies = [
   "cryptography>=43",
   "aiohttp>=3.10",
   "segno>=1.6",
+  "mfusepy>=3.2.0",
 ]
 
 [project.optional-dependencies]

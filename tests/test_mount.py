@@ -1,0 +1,158 @@
+"""The drive's file system without a real drive: its methods are called as WinFsp would, from another thread."""
+
+import asyncio
+import errno
+import os
+import random
+
+import pytest
+from conftest import read, stream
+
+from vaultmesh import mount
+from vaultmesh.mount import Files
+
+MB = 1 << 20
+
+
+@pytest.fixture
+async def files(boat):
+    e = await boat()
+    return Files(e, asyncio.get_running_loop())
+
+
+def write(fs, path, data, order=None, declare=False, step=100_000):
+    fh = fs.create(path, 0o777)
+    if declare:
+        fs.truncate(path, len(data), fh)
+    spots = list(range(0, len(data), step))
+    for at in order(spots) if order else spots:
+        fs.write(path, data[at:at + step], at, fh)
+    return fh
+
+
+def swapped(spots):
+    """Neighbours change places, as when Windows sends several blocks at once."""
+    return [s for i in range(0, len(spots), 2) for s in reversed(spots[i:i + 2])]
+
+
+def fails(code, fn, *args):
+    with pytest.raises(OSError) as e:
+        fn(*args)
+    assert e.value.errno == code
+
+
+@pytest.mark.parametrize("limit", [10 * MB, MB])  # held in memory, streamed
+@pytest.mark.parametrize("declare", [True, False])
+async def test_blocks_may_arrive_out_of_order(files, monkeypatch, limit, declare):
+    monkeypatch.setattr(mount, "IN_MEMORY", limit)
+    data = random.Random(1).randbytes(3 * MB + 17)
+
+    def work():
+        fh = write(files, "/a.bin", data, swapped, declare)
+        assert files.getattr("/a.bin")["st_size"] == len(data)
+        stored = files.call(files.m.find, "/a.bin")
+        assert (stored is not None) == declare  # an announced size is stored before the last write returns
+        files.release("/a.bin", fh)
+        fh = files.open("/A.BIN", os.O_RDONLY)
+        assert files.read("/a.bin", MB, 2 * MB, fh) == data[2 * MB:3 * MB]
+        assert files.read("/a.bin", MB, 3 * MB, fh) == data[3 * MB:]
+        assert files.read("/a.bin", MB, 9 * MB, fh) == b""
+        files.release("/a.bin", fh)
+    await asyncio.to_thread(work)
+    assert await read(files.e, "/a.bin") == data
+    assert not files.drafts and not files.open_files and not files.e.transfers
+
+
+async def test_edit_in_place(files, monkeypatch):
+    await files.e.receive("/doc.txt", stream(b"hello world"), 11)
+
+    def work():
+        fh = files.open("/doc.txt", os.O_RDWR)
+        assert files.read("/doc.txt", 5, 0, fh) == b"hello"
+        files.write("/doc.txt", b"W", 6, fh)
+        files.write("/doc.txt", b"!", 13, fh)
+        assert files.read("/doc.txt", 99, 0, fh) == b"hello World\0\0!"
+        files.truncate("/doc.txt", 12, fh)
+        files.release("/doc.txt", fh)
+        files.truncate("/doc.txt", 11)
+        monkeypatch.setattr(mount, "IN_MEMORY", 5)
+        fh = files.open("/doc.txt", os.O_RDWR)
+        fails(errno.EACCES, files.write, "/doc.txt", b"x", 0, fh)
+        files.release("/doc.txt", fh)
+    await asyncio.to_thread(work)
+    assert await read(files.e, "/doc.txt") == b"hello World"
+
+
+async def test_a_copy_that_stops_leaves_nothing(files, monkeypatch):
+    monkeypatch.setattr(mount, "IN_MEMORY", MB)
+
+    def work():
+        for path, end in (("/closed", files.release), ("/deleted", None)):
+            fh = files.create(path, 0)
+            files.truncate(path, 9 * MB, fh)
+            files.write(path, b"x" * MB, 0, fh)
+            if end is None:
+                files.unlink(path)
+                fails(errno.EIO, files.write, path, b"x", MB, fh)
+            files.release(path, fh)
+            fails(errno.ENOENT, files.getattr, path)
+    await asyncio.to_thread(work)
+    assert not files.m.files() and not files.drafts
+
+
+async def test_a_failed_upload_is_reported_or_kept(files):
+    async def broken(*a, **k):
+        raise OSError("down")
+    files.e.carrier.put = broken
+
+    def work():
+        fails(errno.EIO, write, files, "/moved.bin", b"precious", None, True)
+        fh = write(files, "/saved.txt", b"typed")
+        files.release("/saved.txt", fh)
+    await asyncio.to_thread(work)
+    await asyncio.sleep(0)
+    kept = list((files.e.config.root / "unsent").iterdir())
+    assert len(kept) == 1 and kept[0].read_bytes() == b"typed"
+    assert [a["path"] for a in files.e.manifest.local("alerts")] == ["/saved.txt"] and not files.m.files()
+
+
+async def test_folders_names_and_saving_by_renaming(files):
+    def work():
+        files.mkdir("/d", 0)
+        fails(errno.EEXIST, files.mkdir, "/D", 0)
+        fh = write(files, "/d/new.tmp", b"two")
+        assert files.readdir("/d", 0)[2:] == ["new.tmp"]
+        files.rename("/d/new.tmp", "/d/doc.txt")  # still open
+        files.release("/d/new.tmp", fh)
+        fails(errno.ENOTEMPTY, files.rmdir, "/d")
+        files.rename("/d", "/e")
+        files.utimens("/e/doc.txt", (0, 1_700_000_000 * 10**9))
+        assert files.getattr("/e/doc.txt")["st_mtime"] == 1_700_000_000 * 10**9
+        files.unlink("/e/doc.txt")
+        files.rmdir("/e")
+        assert files.readdir("/", 0) == [".", ".."]
+        files.release("/x", files.create("/empty", 0))
+    await asyncio.to_thread(work)
+    assert files.m.need("/empty").size == 0
+    files.e.config.update(read_only=True)
+    await asyncio.to_thread(lambda: fails(errno.EACCES, files.create, "/no", 0))
+
+
+async def test_reading_ahead(files):
+    data = random.Random(2).randbytes(6 * MB)
+    await files.e.receive("/v.mp4", stream(data), len(data))
+    asked = []
+    block = files.e.carrier.block
+
+    async def spy(chat, msg, i):
+        asked.append(i)
+        return await block(chat, msg, i)
+    files.e.carrier.block = spy
+
+    def work():
+        fh = files.open("/v.mp4", os.O_RDONLY)
+        out = b"".join(files.read("/v.mp4", MB, at, fh) for at in range(0, len(data), MB))
+        files.release("/v.mp4", fh)
+        return out
+    assert await asyncio.to_thread(work) == data
+    assert sorted(asked) == list(range(12))  # every block once, although reads and read-ahead overlap

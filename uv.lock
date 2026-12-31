@@ -584,6 +584,15 @@ wheels = [
 ]
 
 [[package]]
+name = "mfusepy"
+version = "3.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/cb/0d/d2bb9376fceea6199ecf53d4c563d51128f08e730820029ba3b4190740e8/mfusepy-3.2.0.tar.gz", hash = "sha256:5e149ef4ce22516996fce232251da7569c2b6bfd9e28b10a7503eae59d88b0d3", size = 78172, upload-time = "2026-11-25T21:48:40.028Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fd/c8/20e55f544b82799b141107eac7cf29304989549ff429254b0998aee15e30/mfusepy-3.2.0-py3-none-any.whl", hash = "sha256:5cbcb155f8483e27b4bd2ac8d2b4b8c36b84b353847bef616ee8f447475baa6a", size = 40247, upload-time = "2026-11-25T21:48:38.939Z" },
+]
+
+[[package]]
 name = "multidict"
 version = "7.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1251,6 +1260,7 @@ dependencies = [
     { name = "aiohttp" },
     { name = "cryptg" },
     { name = "cryptography" },
+    { name = "mfusepy" },
     { name = "segno" },
     { name = "telethon" },
 ]
@@ -1275,6 +1285,7 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.10" },
     { name = "cryptg", specifier = ">=0.5" },
     { name = "cryptography", specifier = ">=43" },
+    { name = "mfusepy", specifier = ">=3.2.0" },
     { name = "pillow", marker = "extra == 'desktop'", specifier = ">=10" },
     { name = "pystray", marker = "extra == 'desktop'", specifier = ">=0.19" },
     { name = "pywebview", marker = "extra == 'desktop'", specifier = ">=5.3" },

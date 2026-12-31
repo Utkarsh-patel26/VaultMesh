@@ -320,7 +320,7 @@ class Engine:
         self._due = {"pull": now + PULL_EVERY, "tend": now + 10, "check": now + 300, "sweep": now + 60, "push": now + 2,
                      "scrub": now + 600}
         self._chores = asyncio.create_task(self._run_chores())
-        if self.config["auto_mount"] and self.drive.ready():
+        if self.config["auto_mount"] and not self.demo and self.drive.ready():
             self.spawn(self.drive.mount(), "Could not mount the drive")
 
     async def sign_out(self) -> None:
@@ -876,7 +876,7 @@ class Engine:
             "folder_channels": bool, "auto_mount": bool, "import_auto": bool, "start_hidden": bool, "privacy": bool,
             "read_only": bool, "up_limit_kb": lambda v: min(1 << 20, max(0, int(v))),
             "down_limit_kb": lambda v: min(1 << 20, max(0, int(v))), "scrub_mb_day": lambda v: min(102400, max(0, int(v))),
-            "label": lambda v: safe_name(str(v), "VaultMesh")[:32],
+            "label": lambda v: safe_name(str(v), "Personal Storage")[:32],
             "letter": lambda v: _one_of(str(v).upper()[:1], "DEFGHIJKLMNOPQRSTUVWXYZ"),
             "write_mode": lambda v: _one_of(v, ("direct", "cache")),
             "import_mode": lambda v: _one_of(v, ("interval", "daily")),

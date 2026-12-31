@@ -264,6 +264,7 @@ class TelegramCarrier:
             async for data, last in every():
                 received += len(data)
                 if last and total == -1:
+                    await land(0)  # the piece that states the total goes last
                     total = count + 1
                 flying.add(asyncio.create_task(send(count, data, total)))
                 count += 1

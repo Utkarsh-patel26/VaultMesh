@@ -1,0 +1,493 @@
+"""The drive itself: a file system that keeps nothing on this computer.
+
+Files are written straight through to the carrier. WinFsp (or FUSE) calls the methods of `Files` on its own threads;
+everything that touches the engine is handed to the engine's loop.
+
+Windows sends several blocks of a file at once and in any order, while holding a lock on the file. So a block that
+comes early is kept in memory and its caller is released at once: making it wait would block the one it waits for.
+"""
+
+import asyncio
+import errno
+import itertools
+import os
+import stat
+import threading
+import time
+from pathlib import Path
+
+from .cargo import Locked
+from .carrier import Gone
+from .manifest import ROOT, Exists, ManifestError, NoParent, NotFound, WrongKind, fold
+
+CAPACITY = 1 << 50       # what Explorer shows as the size of the drive
+IN_MEMORY = 64 << 20     # files up to this size can be edited in place; larger ones can only be written front to back
+EARLY = 64 << 20         # the most that may arrive ahead of a missing block
+PREFETCH = 8 << 20
+WRITES = os.O_WRONLY | os.O_RDWR
+
+
+def fail(code: int) -> OSError:
+    return OSError(code, os.strerror(code))
+
+
+def errno_of(e: BaseException) -> int:
+    for kinds, code in (((NotFound, NoParent), errno.ENOENT), (Exists, errno.EEXIST), (WrongKind, errno.EISDIR),
+                        ((ManifestError, Locked, ValueError), errno.EACCES), (Gone, errno.EIO)):
+        if isinstance(e, kinds):
+            return code
+    return getattr(e, "errno", None) or errno.EIO
+
+
+class Draft:
+    """A file while it is being written. Small ones live in memory until they are closed; large ones are on their
+    way to the carrier from the first block."""
+
+    def __init__(self, files: "Files", path: str, node, new: bool):
+        self.files, self.path, self.node = files, path, node
+        self.lock = threading.RLock()
+        self.users = 0
+        self.dirty = new
+        self.loaded = new or node is None or node.size == 0
+        self.size = 0 if new or node is None else node.size
+        self.mtime: float | None = None
+        self.gone = False
+        self.lost = False             # an error was already reported to the program
+        self.buf = bytearray()        # everything up to `front`, unless streaming
+        self.front = 0                # bytes received without a gap
+        self.early: dict[int, bytes] = {}
+        self.declared = 0             # size announced before the first byte, as Explorer does
+        self.queue: asyncio.Queue | None = None
+        self.upload = None            # the running upload, once streaming
+        self.streamed = False         # the bytes were passed on and are no longer here
+
+    # -------------------------------------------------------- called by the file system
+
+    def write(self, data: bytes, at: int) -> int:
+        with self.lock:
+            if self.gone or self.lost:
+                raise fail(errno.EIO)
+            self._load()
+            if at < self.front and self.streamed:
+                self.files.say(f"{self.path} is too large to change in place. Copy it to your computer, change it and copy it back.")
+                raise fail(errno.EACCES)
+            self.dirty = True
+            self.size = max(self.size, at + len(data))
+            try:
+                if at > self.front:
+                    self.early[at] = data
+                    if sum(map(len, self.early.values())) > EARLY:
+                        raise fail(errno.EFBIG)
+                    return len(data)
+                self._advance(at, data)
+                if self.declared and self.front == self.size == self.declared:
+                    self.declared = 0
+                    self.save()  # before the program hears that its last block is written: a move deletes the original next
+            except BaseException:
+                self.lost = True
+                self.abandon()
+                raise
+            return len(data)
+
+    def _advance(self, at: int, data: bytes) -> None:
+        if not self.streamed and max(self.declared, self.front, at + len(data)) > IN_MEMORY:
+            self._start_stream()
+        while True:
+            if self.streamed:
+                if new := data[self.front - at:]:
+                    self.front += len(new)
+                    self.files.wait(self._feed(new))
+            else:
+                self.buf[at:at + len(data)] = data
+                self.front = len(self.buf)
+            at = min(self.early, default=self.front + 1)
+            if at > self.front:
+                return
+            data = self.early.pop(at)
+
+    def _start_stream(self) -> None:
+        self.streamed = True
+        self.queue = asyncio.Queue(8)
+        total = self.declared or None
+        self.upload = self.files.start(self.files.e.receive(self.path, self._source(), total, self.mtime))
+        for i in range(0, len(self.buf), 1 << 20):
+            self.files.wait(self._feed(bytes(self.buf[i:i + (1 << 20)])))
+        self.buf = bytearray()
+
+    async def _source(self):
+        while (chunk := await self.queue.get()) is not None:
+            yield chunk
+
+    async def _feed(self, chunk: bytes | None) -> None:
+        """Waits while the carrier is slower than the program."""
+        upload = asyncio.wrap_future(self.upload)
+        upload.add_done_callback(lambda f: f.cancelled() or f.exception())  # reported by whoever waits for the upload
+        putting = asyncio.ensure_future(self.queue.put(chunk))
+        await asyncio.wait({putting, upload}, return_when=asyncio.FIRST_COMPLETED)
+        if not putting.done():
+            putting.cancel()
+            await upload
+            raise OSError("The upload ended early.")
+
+    def _load(self) -> None:
+        """Bring a stored file into memory before its first change."""
+        if self.loaded:
+            return
+        if self.node.size > IN_MEMORY:
+            self.files.say(f"{self.path} is too large to change in place. Copy it to your computer, change it and copy it back.")
+            raise fail(errno.EACCES)
+        self.buf = bytearray(self.files.wait(self.files.fetch(self.node, 0, self.node.size)))
+        self.front, self.loaded = len(self.buf), True
+
+    def truncate(self, size: int) -> None:
+        with self.lock:
+            if size == self.size:
+                return
+            if self.streamed:
+                raise fail(errno.EACCES)
+            if size == 0:
+                self.loaded = True
+            self._load()
+            self.dirty = True
+            if size < self.front:
+                del self.buf[size:]
+                self.front = size
+            self.early = {k: v[:size - k] for k, v in self.early.items() if k < size}
+            self.size = size
+            self.declared = size if self.front == 0 and not self.early else 0
+
+    def read(self, size: int, at: int) -> bytes:
+        with self.lock:
+            if self.streamed:
+                if self.dirty or self.node is None:
+                    raise fail(errno.EACCES)
+                return self.files.wait(self.files.fetch(self.node, at, min(at + size, self.size)))
+            if not self.loaded:
+                return self.files.wait(self.files.fetch(self.node, at, min(at + size, self.size)))
+            return bytes(self._whole()[at:at + size])
+
+    def _whole(self) -> bytearray:
+        if self.front == self.size:
+            return self.buf
+        if self.size > IN_MEMORY:
+            raise fail(errno.EFBIG)
+        out = self.buf + bytes(self.size - self.front)  # gaps read as zeros, as on any disk
+        for at, data in self.early.items():
+            out[at:at + len(data)] = data
+        return out
+
+    def save(self) -> None:
+        """Returns once the carrier has the file."""
+        with self.lock:
+            if self.gone or not self.dirty:
+                return
+            if self.streamed:
+                if self.front != self.size:
+                    raise OSError("The copy stopped before the end of the file.")
+                self.files.wait(self._feed(None))
+                self.node = self.upload.result()
+            else:
+                data = bytes(self._whole())
+
+                async def once():
+                    for i in range(0, len(data), 1 << 20):
+                        yield data[i:i + (1 << 20)]
+                self.upload = self.files.start(self.files.e.receive(self.path, once(), len(data), self.mtime))
+                self.node = self.upload.result()
+            self.dirty = False
+
+    def abandon(self) -> None:
+        if self.upload:
+            self.upload.cancel()
+
+    def set_time(self, mtime: float) -> None:
+        self.mtime = mtime
+        if self.node and not self.dirty:
+            self.files.call(self.files.m.touch, self.path, mtime)
+
+
+class Files:
+    """What WinFsp and FUSE call. Paths always start with a slash."""
+
+    use_ns = True
+
+    def __init__(self, engine, loop: asyncio.AbstractEventLoop):
+        self.e, self.m, self.loop = engine, engine.manifest, loop
+        self.drafts: dict[str, Draft] = {}
+        self.open_files: dict[int, tuple] = {}   # number -> (draft or None, node or None)
+        self.reading: dict[int, int] = {}        # number -> where the last read ended
+        self._numbers = itertools.count(1)
+        self._lock = threading.RLock()
+        self._warm: set[asyncio.Task] = set()
+        self.session = None
+
+    # -------------------------------------------------------- crossing into the engine's loop
+
+    def start(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+    def wait(self, coro):
+        return self.start(coro).result()
+
+    def call(self, fn, *args):
+        async def run():
+            return fn(*args)
+        return self.wait(run())
+
+    def say(self, text: str) -> None:
+        self.loop.call_soon_threadsafe(self.e.log, text, True)
+
+    async def fetch(self, node, start: int, end: int) -> bytes:
+        return b"".join([c async for c in self.e.read(node, start, end)]) if end > start else b""
+
+    def __getattribute__(self, name):
+        """Every operation reports engine errors as error numbers."""
+        fn = object.__getattribute__(self, name)
+        if name not in OPERATIONS:
+            return fn
+
+        def guarded(*args):
+            try:
+                return fn(*args)
+            except Exception as e:  # noqa: BLE001 - nothing may escape into the driver
+                raise fail(errno_of(e)) from e
+            except asyncio.CancelledError:
+                raise fail(errno.EIO) from None
+        return guarded
+
+    # -------------------------------------------------------- the drive as a whole
+
+    def init_with_config(self, conn, config) -> None:
+        import mfusepy
+        self.session = mfusepy._libfuse.fuse_get_context().contents.fuse
+        if conn is not None and os.name == "nt":
+            conn.enable_capability(mfusepy.FuseCapability.CASE_INSENSITIVE)
+
+    def statfs(self, path):
+        unit = 1 << 16
+        used = self.call(self.m.stats)["bytes"]
+        free = (CAPACITY - used) // unit
+        return {"f_bsize": unit, "f_frsize": unit, "f_blocks": CAPACITY // unit, "f_bfree": free, "f_bavail": free,
+                "f_namemax": 255}
+
+    def unsaved(self) -> list[Draft]:
+        return [d for d in list(self.drafts.values()) if d.dirty and not d.lost and not d.gone]
+
+    # -------------------------------------------------------- looking
+
+    def _attributes(self, is_dir: bool, size: int, mtime: float) -> dict:
+        rights = 0o555 if self.e.config["read_only"] else 0o777
+        t = int(mtime * 1e9)
+        return {"st_mode": (stat.S_IFDIR if is_dir else stat.S_IFREG) | rights, "st_nlink": 1, "st_size": size,
+                "st_mtime": t, "st_ctime": t, "st_atime": t, "st_birthtime": t}
+
+    def getattr(self, path, fh=None):
+        if (d := self.drafts.get(fold(path))) and not d.gone and (d.dirty or d.node):
+            return self._attributes(False, d.size, d.mtime or (d.node.mtime if d.node else time.time()))
+        n = self.call(self.m.find, path)
+        if n is None:
+            raise fail(errno.ENOENT)
+        return self._attributes(n.is_dir, n.size, n.mtime)
+
+    def readdir(self, path, fh):
+        names = {fold(n.name): n.name for n in self.call(lambda: self.m.children(self.m.need(path).id))}
+        for d in list(self.drafts.values()):
+            head, _, name = d.path.rpartition("/")
+            if fold(head or "/") == fold(path) and d.dirty and not d.gone:
+                names.setdefault(fold(name), name)
+        return [".", "..", *names.values()]
+
+    # -------------------------------------------------------- folders and names
+
+    def mkdir(self, path, mode):
+        self.call(self._changing, self.m.mkdir, path)
+
+    def _changing(self, fn, *args):
+        self.e._check_writable()
+        return fn(*args)
+
+    def rmdir(self, path):
+        if len(self.readdir(path, 0)) > 2:
+            raise fail(errno.ENOTEMPTY)
+        self.call(self._changing, self.m.remove, path)
+
+    def unlink(self, path):
+        with self._lock:
+            d = self.drafts.pop(fold(path), None)
+        if d:
+            d.gone = True
+            d.abandon()
+            if self.call(self.m.find, path) is None:
+                return
+        self.call(self._changing, self.m.remove, path)
+
+    def rename(self, old, new):
+        under = fold(old) + "/"
+        for key, d in list(self.drafts.items()):
+            if key == fold(old) or key.startswith(under):
+                if d.streamed and d.dirty:
+                    raise fail(errno.EBUSY)
+                d.save()
+        with self._lock:
+            self.call(self._changing, self.e.move, old, new)
+            for key, d in list(self.drafts.items()):
+                if key == fold(old) or key.startswith(under):
+                    del self.drafts[key]
+                    d.path = new + d.path[len(old):]
+                    self.drafts[fold(d.path)] = d
+
+    def utimens(self, path, times=None):
+        mtime = times[1] / 1e9 if times else time.time()
+        if d := self.drafts.get(fold(path)):
+            return d.set_time(mtime)
+        n = self.call(self.m.find, path)
+        if n and n.id != ROOT and abs(n.mtime - mtime) > 0.001:
+            self.call(self._changing, self.m.touch, path, mtime)
+
+    def chmod(self, path, mode):
+        pass
+
+    def chown(self, path, uid, gid):
+        pass
+
+    # -------------------------------------------------------- files
+
+    def _number(self, draft, node) -> int:
+        n = next(self._numbers)
+        self.open_files[n] = (draft, node)
+        return n
+
+    def _draft(self, path: str, new: bool) -> Draft:
+        """The file being written at `path`. A draft leaves the table only after it is stored, so when there is none
+        the stored version, looked up under the same lock, is the latest."""
+        with self._lock:
+            d = self.drafts.get(fold(path))
+            if d is None or d.lost:
+                node = None if new else self.call(self.m.find, path)
+                if node is None and not new:
+                    raise fail(errno.ENOENT)
+                d = self.drafts[fold(path)] = Draft(self, path, node, new)
+            d.users += 1
+            return d
+
+    def create(self, path, mode, fi=None):
+        self.call(self._changing, self.m._place, path)
+        return self._number(self._draft(path, True), None)
+
+    def open(self, path, flags):
+        if flags & WRITES:
+            self.call(self._changing, lambda: None)
+        with self._lock:
+            d = self.drafts.get(fold(path))
+            if not flags & WRITES and (d is None or d.lost):
+                if (node := self.call(self.m.find, path)) is None:
+                    raise fail(errno.ENOENT)
+                return self._number(None, node)
+            d = self._draft(path, False)
+        if flags & os.O_TRUNC:
+            d.truncate(0)
+        return self._number(d, None)
+
+    def truncate(self, path, length, fh=None):
+        if fh in self.open_files and self.open_files[fh][0]:
+            return self.open_files[fh][0].truncate(length)
+        number = self.open(path, os.O_RDWR)
+        try:
+            self.open_files[number][0].truncate(length)
+        finally:
+            self.release(path, number)
+
+    def write(self, path, data, offset, fh):
+        return self.open_files[fh][0].write(data, offset)
+
+    def read(self, path, size, offset, fh):
+        draft, node = self.open_files[fh]
+        if draft:
+            if draft.dirty or draft.node is None or draft.loaded and not draft.streamed:
+                return draft.read(size, offset)
+            node = draft.node
+        end = min(offset + size, node.size)
+        near = abs(offset - self.reading.get(fh, 0)) <= PREFETCH
+        self.reading[fh] = max(end, 0)
+
+        async def get():
+            if near and offset:
+                self.e.cargo.warm(node.parts, end, min(end + PREFETCH, node.size))
+            return await self.fetch(node, offset, end)
+        return self.wait(get())
+
+    def flush(self, path, fh):
+        pass
+
+    def fsync(self, path, datasync, fh):
+        pass
+
+    def release(self, path, fh):
+        draft, _ = self.open_files.pop(fh)
+        self.reading.pop(fh, None)
+        if draft is None:
+            return
+        with draft.lock:
+            draft.users -= 1
+            if draft.users:
+                return
+            try:
+                if draft.lost or draft.gone:
+                    draft.abandon()
+                else:
+                    draft.save()
+            except BaseException as e:  # noqa: BLE001 - the program has already moved on; keep its data
+                draft.lost = True
+                draft.abandon()
+                self._keep(draft, e)
+        with self._lock:
+            if self.drafts.get(fold(draft.path)) is draft and not draft.users:
+                del self.drafts[fold(draft.path)]
+
+    def _keep(self, draft: Draft, why: BaseException) -> None:
+        """The program believes its file is saved, but the carrier did not take it."""
+        text = f"{draft.path} was not saved to the drive ({why or type(why).__name__})."
+        if not draft.streamed and draft.size:
+            folder: Path = self.e.config.root / "unsent"
+            folder.mkdir(exist_ok=True)
+            spot = folder / f"{int(time.time())} {draft.path.rsplit('/', 1)[-1]}"
+            spot.write_bytes(draft._whole())
+            text += f" A copy is in {spot}."
+        self.loop.call_soon_threadsafe(self.e.alert, "unsent", draft.path, text)
+
+
+OPERATIONS = {"statfs", "getattr", "readdir", "mkdir", "rmdir", "unlink", "rename", "utimens", "create", "open", "truncate",
+              "write", "read", "release"}
+
+
+class Mount:
+    """Runs the file system on a thread of its own."""
+
+    def __init__(self, engine, target: str):
+        self.files, self.target = Files(engine, asyncio.get_running_loop()), target
+        self.error = ""
+        self._label = engine.config["label"].replace(",", " ")
+        self.thread = threading.Thread(target=self._run, name="drive", daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        try:
+            import mfusepy
+            options = {"volname": self._label, "FileSystemName": "VaultMesh", "uid": -1, "gid": -1} if os.name == "nt" else {}
+            mfusepy.FUSE(self.files, self.target, foreground=True, **options)
+        except Exception as e:  # noqa: BLE001
+            self.error = str(e) or type(e).__name__
+
+    @property
+    def alive(self) -> bool:
+        return self.thread.is_alive()
+
+    async def stop(self) -> None:
+        for d in self.files.unsaved():
+            d.abandon()
+        if self.alive and self.files.session:
+            import ctypes
+
+            import mfusepy
+            await asyncio.to_thread(mfusepy._libfuse.fuse_exit, ctypes.c_void_p(self.files.session))
+        await asyncio.to_thread(self.thread.join, 15)

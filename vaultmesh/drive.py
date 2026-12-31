@@ -1,4 +1,5 @@
-"""Mounts the local WebDAV endpoint as a drive letter (rclone + WinFsp) or a folder (rclone + FUSE)."""
+"""Mounts the drive letter (WinFsp) or folder (FUSE). Two ways, chosen in Settings: straight to Telegram through
+`mount.py`, or through rclone and the local WebDAV endpoint, which copies to disk first."""
 
 import asyncio
 import os
@@ -12,10 +13,11 @@ from pathlib import Path
 import aiohttp
 
 from . import tools
+from .mount import Mount
 
 WINDOWS = sys.platform == "win32"
 MOUNT_TIMEOUT = 120
-QUIET = ("--vfs-cache-mode", "symlinks not supported", "no hashes in common")
+QUIET = ("--vfs-cache-mode", "Serving remote control", "service rclone has been started", "symlinks not supported", "no hashes in common")
 
 if WINDOWS:
     import ctypes
@@ -57,22 +59,27 @@ class Drive:
         self.token = secrets.token_urlsafe(32)
         self.mounted: str | None = None
         self.busy = ""
+        self._direct: Mount | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._job = None
-        self._rc: tuple[str, aiohttp.BasicAuth] | None = None
+        self._rc: tuple[str, dict] | None = None
         self._tail: deque[str] = deque(maxlen=5)
         self._queue: list[dict] = []
         self._watchers: list[asyncio.Task] = []
         self._lock = asyncio.Lock()
 
+    @property
+    def direct(self) -> bool:
+        return self.e.config["write_mode"] == "direct"
+
     def view(self) -> dict:
         used = used_letters()
         return {"mounted": self.mounted, "busy": self.busy, "windows": WINDOWS,
-                "rclone": bool(tools.rclone_path(self.e.config.root)), "winfsp": tools.winfsp_installed(),
+                "rclone": self.direct or bool(tools.rclone_path(self.e.config.root)), "winfsp": tools.winfsp_installed(),
                 "letters": [x for x in "DEFGHIJKLMNOPQRSTUVWXYZ" if x not in used or self.mounted == f"{x}:"]}
 
     def ready(self) -> bool:
-        return bool(self.port and tools.rclone_path(self.e.config.root) and tools.winfsp_installed())
+        return bool(tools.winfsp_installed() and (self.direct or self.port and tools.rclone_path(self.e.config.root)))
 
     def queue_view(self) -> list[dict]:
         active = {t.path for t in self.e.transfers.values()}
@@ -87,10 +94,9 @@ class Drive:
         tmp.mkdir(parents=True, exist_ok=True)
         conf = cache / "rclone.conf"
         conf.touch()
-        # Direct mode keeps only files opened for read-and-write, briefly; everything else streams through.
-        mode = (["--vfs-cache-mode=full", f"--vfs-cache-max-size={c['write_cache_gb']}G", "--vfs-cache-max-age=168h"]
-                if c["write_mode"] == "cache" else
-                ["--vfs-cache-mode=minimal", "--vfs-cache-max-age=1m", "--vfs-cache-poll-interval=15s"])
+        # rclone cannot do without its disk cache here: Explorer opens copies for reading and writing and sends blocks
+        # out of order, and with the cache off large copies then stop halfway.
+        mode = ["--vfs-cache-mode=full", f"--vfs-cache-max-size={c['write_cache_gb']}G", "--vfs-cache-max-age=168h"]
         args = [str(rclone), "mount", "vaultmesh:", target, f"--config={conf}", f"--cache-dir={cache}", f"--temp-dir={tmp}",
                 *mode, "--vfs-write-back=3s", "--vfs-read-chunk-size=16M", "--vfs-read-chunk-size-limit=256M",
                 "--buffer-size=1M", "--dir-cache-time=5s", "--poll-interval=0", "--timeout=2h", "--contimeout=30s",
@@ -113,7 +119,7 @@ class Drive:
             if self.mounted:
                 return
             self.e._need_ready()
-            if not (rclone := tools.rclone_path(self.e.config.root)):
+            if not (rclone := tools.rclone_path(self.e.config.root)) and not self.direct:
                 raise OSError("rclone is missing. Get it from the Drive panel.")
             if not tools.winfsp_installed():
                 raise OSError("WinFsp is missing. Install it from the Drive panel.")
@@ -132,10 +138,34 @@ class Drive:
             self.busy = "Mounting"
             self.e.emit()
             try:
-                await self._launch(rclone, target)
+                await (self._go_direct(target) if self.direct else self._launch(rclone, target))
             finally:
                 self.busy = ""
                 self.e.emit()
+
+    async def _go_direct(self, target: str) -> None:
+        self._direct = m = Mount(self.e, target)
+        deadline = time.monotonic() + 30
+        while not (target[0] in used_letters() if WINDOWS else os.path.ismount(target)):
+            if not m.alive or time.monotonic() > deadline:
+                self._direct = None
+                await m.stop()
+                raise OSError(f"The drive could not be mounted. {m.error}")
+            await asyncio.sleep(0.05)
+        self.mounted = target
+        self._watchers = [asyncio.create_task(self._watch_direct(m))]
+        self.e.log(f"Drive mounted at {target}")
+
+    async def _watch_direct(self, m: Mount) -> None:
+        while m.alive:
+            await asyncio.sleep(1)
+        if self._direct is m:
+            self.mounted = self._direct = None
+            self.e.log(f"The drive was unmounted unexpectedly. {m.error}", error=True)
+
+    def unsaved(self) -> int:
+        """Files a program has written to the drive that Telegram does not have yet."""
+        return len(self._direct.files.unsaved()) if self._direct else 0
 
     async def _launch(self, rclone: Path, target: str) -> None:
         rc_port = _free_port()
@@ -146,7 +176,7 @@ class Drive:
             creationflags=subprocess.CREATE_NO_WINDOW if WINDOWS else 0)
         if WINDOWS:
             self._job = _tie_to_us(proc.pid)
-        self._rc = (f"http://127.0.0.1:{rc_port}", aiohttp.BasicAuth("vaultmesh", env["RCLONE_RC_PASS"]))
+        self._rc = (f"http://127.0.0.1:{rc_port}", {"Authorization": aiohttp.encode_basic_auth("vaultmesh", env["RCLONE_RC_PASS"])})
         self._watchers = [asyncio.create_task(self._read_log(proc))]
         deadline = time.monotonic() + MOUNT_TIMEOUT  # a cold start behind an antivirus scan can be slow
         try:
@@ -183,13 +213,16 @@ class Drive:
                 return
             if not force:
                 self._queue = await self._pending()
-                if self._queue:
-                    raise ValueError(f"{len(self._queue)} file(s) are still waiting to upload. Try again when they finish.")
+                if waiting := len(self._queue) + self.unsaved():
+                    raise ValueError(f"{waiting} file(s) are still waiting to upload. Try again when they finish.")
             await self._end()
             self.e.log("Drive unmounted.")
 
     async def _end(self) -> None:
         proc, self._proc, self.mounted = self._proc, None, None
+        direct, self._direct = self._direct, None
+        if direct:
+            await direct.stop()
         if proc and proc.returncode is None:
             try:
                 await self._ask("core/quit")
@@ -210,8 +243,8 @@ class Drive:
     async def _ask(self, command: str) -> dict:
         if not self._rc:
             return {}
-        url, auth = self._rc
-        async with aiohttp.ClientSession(auth=auth, timeout=aiohttp.ClientTimeout(total=5)) as web:
+        url, headers = self._rc
+        async with aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as web:
             async with web.post(f"{url}/{command}", json={}) as r:
                 return await r.json() if r.ok else {}
 
@@ -231,7 +264,7 @@ class Drive:
 
     async def forget(self, path: str) -> None:
         """After a cancel: drop the copy rclone would otherwise keep retrying."""
-        if self.mounted and any("/" + q["name"] == path for q in await self._pending()):
+        if self.mounted and not self._direct and any("/" + q["name"] == path for q in await self._pending()):
             await asyncio.to_thread(Path(self.mounted + path).unlink, missing_ok=True)
 
     def open_in_files(self) -> None:

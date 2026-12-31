@@ -721,10 +721,10 @@ function copyTile() {
   const s = S.settings;
   const radio = (value, label, note) => h("label.check", h("input", { type: "radio", name: "mode", checked: s.write_mode === value, onchange: () => set({ write_mode: value }) }), h("span", label, h("small", note)));
   return region("copy", [s.write_mode, s.write_cache_gb, s.read_cache_mb, s.cache_dir, s.trash_days, S.cache_bytes >> 20, s.up_limit_kb, s.down_limit_kb, s.read_only], () => h("section.tile", h("div.pad", h("h1", "Copying and cache"),
-    radio("direct", "Send straight to Telegram", "The copy window shows the real upload speed, and almost nothing touches your disk."),
-    radio("cache", "Copy to disk first, upload in the background", "Copies finish fast and programs can edit files in place. Keep originals until Transfers is empty."),
+    radio("direct", "Send straight to Telegram", "Uses no space on this computer. The copy window shows the real upload speed. Files up to 64 MB can be edited in place."),
+    radio("cache", "Copy to disk first, upload in the background", "Copies finish fast and programs can edit files in place, but files take up disk space until they are uploaded. Keep originals until Transfers is empty."),
     h("div.row", s.write_mode === "cache" && h("label.field", h("span", "Upload cache, GB"), h("input", { type: "number", min: 1, max: 500, value: s.write_cache_gb, onchange: (e) => set({ write_cache_gb: +e.target.value }) })),
-      h("label.field", h("span", "Preview cache"), select([[0, "Off"], [256, "256 MB"], [1024, "1 GB"], [5120, "5 GB"], [10240, "10 GB"]], s.read_cache_mb, (v) => set({ read_cache_mb: +v }))),
+      h("label.field", h("span", "Preview cache on disk"), select([[0, "Off"], [256, "256 MB"], [1024, "1 GB"], [5120, "5 GB"], [10240, "10 GB"]], s.read_cache_mb, (v) => set({ read_cache_mb: +v }))),
       h("label.field", h("span", "Keep trash for, days"), h("input", { type: "number", min: 0, max: 365, value: s.trash_days, onchange: (e) => set({ trash_days: +e.target.value }) }))),
     h("div.row", h("label.field", h("span", "Upload limit"), select(LIMITS, s.up_limit_kb, (v) => set({ up_limit_kb: +v }))),
       h("label.field", h("span", "Download limit"), select(LIMITS, s.down_limit_kb, (v) => set({ down_limit_kb: +v })))),
