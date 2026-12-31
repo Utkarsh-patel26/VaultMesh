@@ -22,8 +22,9 @@ Press the number to switch.
 | 3 | Channels | Folders that are channels, and imports |
 | 4 | Settings | Drive, copying, vault, colours, account |
 | 5 | Log | What happened, newest first |
-| 6 | Health | Integrity checks, duplicates, biggest files |
-| 7 | Safety | Folder backup, earlier file lists, saving everything, vault lock, devices |
+| 6 | Health | Traffic, integrity checks, use of space, duplicates, biggest files |
+| 7 | Safety | Folder backup, how long things stay, earlier file lists, lost files, vault lock, devices, access log |
+| 8 | Library | Photos, tags, saved searches, playlists, looking inside files |
 
 In Files, the coloured blocks are the **stowage plan**: every item in the folder, bigger for bigger files,
 coloured by kind. Click to select, double-click to open.
@@ -40,7 +41,10 @@ coloured by kind. Click to select, double-click to open.
 | Ctrl X, C, V | Cut, copy, paste. Copies take no extra space. |
 | Ctrl A, Esc | Select all, clear |
 | P | Privacy mode: blur names and previews while sharing your screen. Explorer is not affected. |
+| F | Full view of the selected file |
 | ? | Show this list |
+
+Change them in Settings, Shortcuts.
 
 Ctrl-click and Shift-click select several items. Drop files or folders from Explorer to upload them; drag a
 row onto a folder to move it. Uploading a name that exists keeps both.
@@ -50,17 +54,20 @@ row onto a folder to move it. Uploading a name that exists keeps both.
 Combine words with `kind:photos` (videos, music, documents, programs, archives), `ext:pdf,docx`, `size>10mb`,
 `size<1gb`, `after:2026-01-31`, `before:2026-02-28`, `sealed:no` and `in:/Folder`.
 `is:recent`, `is:frequent` and `is:forgotten` (over 50 MB, not opened here for 90 days) use what this computer remembers
-about opened files.
+about opened files. `tag:holiday` finds tags. After you switch on *Look inside files* in Library, `text:"rent contract"`,
+`taken:2026-05` and `camera:pixel` work too. *Keep this search* saves one in Library.
 
 ### Films
 
 The preview pane plays what the browser engine can play. Subtitles named like the film (`Film.srt`, `Film.en.srt`, `.vtt`) in
-the same folder are offered. *Continue at* returns to where you stopped, also on another computer. *Small window* keeps
+the same folder are offered. *Get subtitles from the film* takes out those inside it; for MKV files the whole film is read once.
+*Play on a TV* finds DLNA players on your network. *Continue at* returns to where you stopped, also on another computer. *Small window* keeps
 the picture above other programs. For other formats, open the film from the drive with a player such as VLC.
 
 ### Transfers
 
-*Pause* holds one transfer, *Pause uploads* holds all uploads, also those of the drive. *First* makes the other uploads wait. A
+*Pause* holds one transfer, *Pause uploads* holds all uploads, also those of the drive. Each upload can go first, normal or last. If one
+breaks off, send the same file again within a day: it continues after the last complete message. A
 program that is copying to the drive waits as well, and may give up after a long pause.
 
 ### Earlier versions
@@ -71,10 +78,15 @@ become a version. Versions expire together with the trash.
 ## Safety
 
 - **Back up folders.** New and changed files of chosen folders are copied to `/Backup/<computer>/<folder>`. Deleting the original
-  never deletes the copy. Changed files keep their earlier versions as long as the trash does. Build output, `node_modules`
+  never deletes the copy. Changes are copied within a minute or so, and earlier versions stay for a year, fewer of the older ones. A USB disk is copied when
+  you plug it in. *Git repository* stores the whole history as one file that `git clone` opens; uncommitted changes are not in it. Build output, `node_modules`
   and temporary files are left out. A `.driveignore` file leaves out more, with the rules of `.gitignore`.
+- **How long things stay.** One period for everything, and rules for folders: deleted files, earlier versions, how many of them.
+- **Find lost files.** Reads every message and lists files that are in no list. Use it when the file list is damaged.
+- **Who opened what.** Openings, deletions and vault use on this computer. Changing the log from outside is noticed.
 - **Go back in time.** A copy of the file list is kept on this computer each day. Going back moves everything to where it was.
-  Files added since go to the trash. Files already emptied from the trash cannot return.
+  Files added since go to the trash. Files that left Telegram cannot return; *Going back in time reaches* keeps them longer. A copy with a name
+  stays until you remove it.
 - **Copies on this computer.** *Save everything to a folder* writes ordinary files, for example to a USB disk. Running it
   again adds what is missing.
 - **Vault lock.** After some time without use, or together with the screen. A locked drive looks empty. The **recovery key**
@@ -162,6 +174,7 @@ vaultmesh --browser            use your browser instead of a window
 vaultmesh --demo               try it without an account
 vaultmesh --data FOLDER        use another data folder
 vaultmesh serve                run without a window, print the address
+vaultmesh login                sign in from a terminal, with a QR code or phone number
 vaultmesh setup                download rclone
 vaultmesh ls [PATH]            list a folder
 vaultmesh put FILE PATH        upload
@@ -169,7 +182,7 @@ vaultmesh get PATH FILE        download
 vaultmesh check                find files whose messages were deleted on Telegram
 ```
 
-`ls`, `put`, `get` and `check` need the app to be closed. Prefix with `uv run` outside the virtual environment.
+`put` hands the file to the app when it is running. `ls`, `get` and `check` need it to be closed. Prefix with `uv run` outside the virtual environment.
 
 ## Troubleshooting
 

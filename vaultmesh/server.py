@@ -246,6 +246,7 @@ class Server:
         return web.json_response({"rows": rows, "broken": self.e.notices.broken})
 
     async def traffic(self, request):
+        await self.e.notices.keep_day()
         return web.json_response(self.m.local("traffic", {}))
 
     async def thumb(self, request):
@@ -508,6 +509,7 @@ class Server:
 
     async def act_empty_trash(self, id=None):
         self.e._check_writable()
+        self.e.history.save()  # shows later what was there, even though the contents are gone
         await self.e.empty_trash(id)
 
     async def act_pause(self, on, id=None):
