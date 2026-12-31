@@ -145,6 +145,7 @@ def run(rt: Runtime, hidden: bool) -> None:
             if not window.create_confirmation_dialog("Files are still uploading", f"{waiting} file(s) are not on Telegram yet. "
                                                      "Quitting stops them. Quit anyway?"):
                 return
+        rt.asked = True
         quitting.set()
         window.destroy()
 

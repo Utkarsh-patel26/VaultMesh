@@ -148,6 +148,10 @@ def leave_when_told(rt) -> None:
 
 
 def main(argv=None) -> int:
+    given = sys.argv[1:] if argv is None else argv
+    if given[:1] == ["--change"]:
+        from . import updates
+        return updates.helper(given[1:])
     args = parse(argv)
     if args.demo and args.data == config.home():
         args.data = args.data.with_name(args.data.name + "-demo")
@@ -187,7 +191,10 @@ def main(argv=None) -> int:
         if args.command == "serve" or args.browser or not desktop.available():
             print(rt.server.url, flush=True)
             done = threading.Event()
-            rt.server.on_quit = done.set
+            def quit_():
+                rt.asked = True
+                done.set()
+            rt.server.on_quit = quit_
             rt.server.on_show = lambda: webbrowser.open(rt.server.url)
             if args.browser:
                 webbrowser.open(rt.server.url)
@@ -200,6 +207,7 @@ def main(argv=None) -> int:
             desktop.run(rt, args.hidden or rt.engine.config["start_hidden"])
     finally:
         rt.stop()
+    rt.engine.updates.leave(rt.asked, [a for a in given if a != "--hidden"])
     return 0
 
 

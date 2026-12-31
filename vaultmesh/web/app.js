@@ -7,6 +7,7 @@ import { listsTile as playlistsTile, loadLibrary, photosTile, readTile, relatedL
 import { bindings, combo, help, keepTile, programsTile, rebuildTile, shortcutsTile, sortTile, storageTile } from "./rules.js";
 import { folderKeys, guardOf, isShut, shut, waysIn, waysSetup } from "./keys.js";
 import { nearTile } from "./near.js";
+import { updatesTile } from "./updates.js";
 import { syncTile } from "./sync.js";
 import { mine, speak } from "./words.js";
 import { rescueTile, storageForm, storesTile } from "./stores.js";
@@ -56,11 +57,11 @@ function draw() {
     files: () => [filesTile(), previewTile(), movesTile()], trash: () => [trashTile()],
     sources: () => [folderTile(), importTile(), sortTile(S, region)],
     library: () => [photosTile(LIB, region), savedTile(LIB, region), playlistsTile(LIB, region), readTile(LIB, region)],
-    settings: () => [driveTile(), copyTile(), storesTile(S, region, draw), storageTile(S, region), nearTile(S, region, { open: reveal }), vaultTile(), themeTile(), shortcutsTile(S, region), programsTile(S, region), accountTile()], log: () => [logTile()], health: () => [trafficTile(), integrityTile(), spaceTile(), duplicatesTile(), biggestTile()],
+    settings: () => [driveTile(), copyTile(), storesTile(S, region, draw), storageTile(S, region), nearTile(S, region, { open: reveal }), vaultTile(), themeTile(), shortcutsTile(S, region), programsTile(S, region), updatesTile(S, region), accountTile()], log: () => [logTile()], health: () => [trafficTile(), integrityTile(), spaceTile(), duplicatesTile(), biggestTile()],
     safety: () => [backupTile(), syncTile(S, region), keepTile(S, region), listsTile(), rebuildTile(S, region), saveTile(), lockTile(), devicesTile(), accessTile(), rescueTile(S, region, { go })],
-  }[mode]();
-  if (layout !== mode) {
-    layout = mode;
+  }[mode]().filter(Boolean);
+  if (layout !== mode + tiles.length) {
+    layout = mode + tiles.length;
     $("#deck").className = { login: "login", locked: "login", files: "files", trash: "one", log: "one" }[mode] || "board";
     $("#deck").replaceChildren(...tiles);
   }

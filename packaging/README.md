@@ -9,3 +9,25 @@ python -B -m PyInstaller --distpath dist --workpath work /absolute/path/to/packa
 Copy the entire dist/VaultMesh folder. Keep _internal beside the executable. Put an empty file named portable next to the executable to use the sibling data directory. Without that marker normal settings apply. Explicit --data takes precedence and --demo uses a separate data-demo directory. Choose a writable, private location. Never redistribute a used data folder or put it in source control. Windows-protected settings may still be tied to the user and machine. The marker changes the data location only.
 
 To exercise the real build from the repository, set VM_BUILD_OUT to a new absolute directory outside the checkout and run tests/test_vm_portable.py in the external build environment. It stages only sources and web assets and checks the frozen command's help output with and without the marker.
+
+## Updates
+
+Once, make your own signing key, outside the repository, and keep a copy in a safe place:
+
+```text
+uv run python scripts/release.py key D:/private/vaultmesh.key
+```
+
+This writes the public half to `vaultmesh/release_key.py`. Build after that. For every new version raise `__version__` in `vaultmesh/__init__.py` and
+`version` in `pyproject.toml`, build, and sign:
+
+```text
+uv run python scripts/release.py make dist/VaultMesh D:/releases --key D:/private/vaultmesh.key --notes "What is new"
+```
+
+The two files it writes go into a folder all your computers reach, or behind an https address. Enter that in Settings, Updates. The app takes only
+releases signed with this key, never an older one, and keeps the version before for going back. If a power failure interrupts the change, start
+`versions/<new version>/VaultMesh.exe` by hand: it finishes the change. Windows itself knows nothing of this key; its SmartScreen warning at the
+first start goes away only with a certificate you would have to buy.
+
+`scripts/check_update.py` tries it with a real build and pretend storage.

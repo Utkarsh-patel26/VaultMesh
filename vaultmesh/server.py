@@ -951,6 +951,13 @@ class Server:
     async def act_show(self):
         self.on_show()
 
+    async def act_update_look(self, get=False):
+        return {"newer": await self.e.updates.look(bool(get))}
+
+    async def act_update_use(self, version):
+        self.e.updates.choose(version)
+        await self.act_quit()
+
     async def act_quit(self):
         if self.on_quit:
             asyncio.get_running_loop().call_later(0.2, self.on_quit)

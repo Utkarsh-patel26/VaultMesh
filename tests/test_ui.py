@@ -688,3 +688,21 @@ async def test_drive_for_one_folder(page):
     await page.click(".chat:has-text('Old') >> text=Remove")
     await page.wait_for_selector("text=Its folder was deleted", state="detached")
     assert [x["id"] for x in e.config["drives"]] == ["d1"]
+
+
+async def test_updates(page):
+    u = page.engine.updates
+    await page.keyboard.press("4")
+    await page.wait_for_selector("h1:text('Drive')")
+    await holds(page, "![...document.querySelector('#deck').childNodes].some((x) => x.nodeType === 3)")
+    u.view = lambda: {"version": "0.1.0", "key": True, "found": {"version": "0.2.0", "notes": "Faster copies.", "size": 90_000_000}, "done": 0, "busy": False,
+                      "error": "", "next": None, "ready": "0.2.0", "back": "0.0.9"}
+    page.engine.emit()
+    await page.wait_for_selector("text=Restart with version 0.2.0")
+    await page.locator("h1:text('Updates')").scroll_into_view_if_needed()
+    await shot(page, "updates")
+    await page.fill("label:has-text('Where new versions are') input", "https://example.org/releases")
+    await page.keyboard.press("Tab")
+    await until(lambda: page.engine.config["update_from"] == "https://example.org/releases")
+    await page.click("text=Go back to version 0.0.9")
+    await page.wait_for_selector("text=Your files and settings stay as they are.")

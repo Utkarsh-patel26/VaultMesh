@@ -933,5 +933,20 @@
   "Vault opened with Windows Hello": "Vault opened with Windows Hello",
   "Security key added": "Security key added",
   "Vault opened with a security key": "Vault opened with a security key",
-  "Security key removed": "Security key removed"
+  "Security key removed": "Security key removed",
+  "Updates": "Updates",
+  "This is version {0}. A new one is used only if you signed it with your own key.": "This is version {0}. A new one is used only if you signed it with your own key.",
+  "This build has no key for updates. See packaging/README.md.": "This build has no key for updates. See packaging/README.md.",
+  "Where new versions are, a folder or an https address": "Where new versions are, a folder or an https address",
+  "{0} of {1} fetched": "{0} of {1} fetched",
+  "Looking for a new version.": "Looking for a new version.",
+  "Version {0}": "Version {0}",
+  "Restart with version {0}": "Restart with version {0}",
+  "Download it": "Download it",
+  "Look now": "Look now",
+  "Go back to version {0}": "Go back to version {0}",
+  "Go back to version {0}?": "Go back to version {0}?",
+  "The program restarts. Your files and settings stay as they are. An older version may not know settings made since.": "The program restarts. Your files and settings stay as they are. An older version may not know settings made since.",
+  "Fetch new versions and install them when I quit": "Fetch new versions and install them when I quit",
+  "Looks once a day.": "Looks once a day."
 }

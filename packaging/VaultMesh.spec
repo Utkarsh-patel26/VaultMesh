@@ -19,5 +19,5 @@ analysis = Analysis(
     excludes=["pytest", "tkinter"],
 )
 pyz = PYZ(analysis.pure)
-exe = EXE(pyz, analysis.scripts, [], exclude_binaries=True, name="VaultMesh", console=True, upx=False)
+exe = EXE(pyz, analysis.scripts, [], exclude_binaries=True, name="VaultMesh", console=True, hide_console="hide-early" if os.name == "nt" else None, upx=False)
 bundle = COLLECT(exe, analysis.binaries, analysis.datas, name="VaultMesh", upx=False)

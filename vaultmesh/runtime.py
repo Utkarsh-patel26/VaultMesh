@@ -16,6 +16,7 @@ class Runtime:
     def __init__(self, root: Path, demo: bool = False, port: int = 0):
         self.root, self.demo, self.want_port = root, demo, port
         self.loop = asyncio.new_event_loop()
+        self.asked = False  # the owner quit it, not the system
         self._thread = threading.Thread(target=self._run, name="vaultmesh", daemon=True)
         self.engine: Engine | None = None
         self.server: Server | None = None

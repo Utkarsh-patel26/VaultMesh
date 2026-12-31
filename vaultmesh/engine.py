@@ -33,6 +33,7 @@ from . import (
     sealing,
     shellmenu,
     sorter,
+    updates,
 )
 from .backup import Backups
 from .cargo import NO_INTERNET, BlockCache, Cargo, Locked
@@ -129,6 +130,7 @@ class Engine:
         self.backups = Backups(self)
         self.syncs = Syncs(self)
         self.keys = Keys(self)
+        self.updates = updates.Updates(self)
         self.lan = Lan(self)
         self.paused = False          # every upload waits
         self.touched = time.monotonic()
@@ -241,7 +243,7 @@ class Engine:
             "sort_rules": [{"id": i} | r for i, r in self.manifest.shared_prefix("sort:").items()],
             "api_keys": [{k: v for k, v in key.items() if k != "hash"} for key in c["api_keys"]],
             "stores": self.fleet.brief() if self.fleet and self.status == "ready" else None,
-            "alerts": self.manifest.local("alerts", []), "frozen": len(self.frozen),
+            "updates": self.updates.view(), "alerts": self.manifest.local("alerts", []), "frozen": len(self.frozen),
             "health": {"at": self.manifest.local("scrubbed_at"), "checked": len(self.manifest.local("checked", {}))},
             "imports": {"running": self.importing, "at": self.manifest.local("imported_at"),
                         "count": len(self.harbor.sources())},
@@ -250,7 +252,7 @@ class Engine:
                                            "import_minutes", "import_time", "start_hidden", "theme", "privacy", "read_only", "up_limit_kb",
                                            "down_limit_kb", "scrub_mb_day", "lock_minutes", "lock_with_screen",
                                            "list_backups", "backup_minutes", "part_mb", "share_blocks", "hours_from", "hours_to", "restore_days", "api_port", "shortcuts",
-                                           "read_files", "pause_metered", "pause_battery", "send_menu", "foresee", "lan", "lan_name", "phone", "language")}
+                                           "read_files", "pause_metered", "pause_battery", "send_menu", "foresee", "lan", "lan_name", "phone", "language", "update_from", "update_auto")}
             | {"cache_dir": str(c.cache_root), "data_dir": str(c.root), "api_id": c["api_id"]},
             "cache_bytes": self.cache.bytes, "log": list(self.lines)[-150:],
         }
@@ -462,7 +464,7 @@ class Engine:
         now = time.monotonic()
         self._due = {"pull": now + PULL_EVERY, "tend": now + 10, "check": now + 300, "sweep": now + 60, "push": now + 2,
                      "scrub": now + 600, "lists": now + 120, "keep": now + 20, "lock": now + WATCH_LOCK,
-                     "reseal": now + 60, "sort": now + SORT_EVERY, "read": now + 20, "power": now + 3, "day": now + 60, "fleet": now + 8, "sync": now + 12, "lan": now + 6, "resume": now + 5}
+                     "reseal": now + 60, "sort": now + SORT_EVERY, "read": now + 20, "power": now + 3, "day": now + 60, "fleet": now + 8, "sync": now + 12, "lan": now + 6, "update": now + 90, "resume": now + 5}
         if self.offline:
             self._due["pull"] = now + RETRY_OFFLINE
         self.touched = time.monotonic()
@@ -954,8 +956,9 @@ class Engine:
                 "fleet": (self._tend_fleet, 60, "Could not look after the other storages"),
                 "lan": (self.lan.tend, LOOK_EVERY, "Could not use the local network"),
                 "sync": (self.syncs.tend, SYNC_EVERY, "Could not sync a folder"),
+                "update": (self.updates.tend, 86400, "Could not look for a new version"),
                 "lock": (self._watch_lock, WATCH_LOCK, "Could not lock the vault")}
-        apart = {"read", "power", "keep", "lock", "lists", "reseal", "fleet", "sync", "lan"}  # may take long, or must not wait for something that does
+        apart = {"read", "power", "keep", "lock", "lists", "reseal", "fleet", "sync", "lan", "update"}  # may take long, or must not wait for something that does
         while True:
             await asyncio.sleep(1)
             now = time.monotonic()
@@ -1581,7 +1584,7 @@ class Engine:
 
     async def configure(self, values: dict) -> None:
         checks = {
-            "folder_channels": bool, "read_files": bool, "pause_metered": bool, "pause_battery": lambda v: min(100, max(0, int(v))), "send_menu": bool, "foresee": bool, "language": lambda v: v if v in ("", "hi") else "", "lan": bool, "phone": bool, "lan_name": lambda v: str(v).strip()[:60], "auto_mount": bool, "import_auto": bool, "start_hidden": bool, "privacy": bool,
+            "folder_channels": bool, "read_files": bool, "pause_metered": bool, "pause_battery": lambda v: min(100, max(0, int(v))), "send_menu": bool, "foresee": bool, "update_auto": bool, "update_from": updates.valid_source, "language": lambda v: v if v in ("", "hi") else "", "lan": bool, "phone": bool, "lan_name": lambda v: str(v).strip()[:60], "auto_mount": bool, "import_auto": bool, "start_hidden": bool, "privacy": bool,
             "read_only": bool, "up_limit_kb": lambda v: min(1 << 20, max(0, int(v))),
             "down_limit_kb": lambda v: min(1 << 20, max(0, int(v))), "scrub_mb_day": lambda v: min(102400, max(0, int(v))),
             "label": lambda v: safe_name(str(v), "Personal Storage")[:32],

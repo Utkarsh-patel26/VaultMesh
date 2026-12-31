@@ -933,5 +933,20 @@
   "Vault opened with Windows Hello": "Windows Hello से वॉल्ट खोला",
   "Security key added": "सुरक्षा कुंजी जोड़ी",
   "Vault opened with a security key": "सुरक्षा कुंजी से वॉल्ट खोला",
-  "Security key removed": "सुरक्षा कुंजी हटाई"
+  "Security key removed": "सुरक्षा कुंजी हटाई",
+  "Updates": "अपडेट",
+  "This is version {0}. A new one is used only if you signed it with your own key.": "यह संस्करण {0} है। नया संस्करण तभी लगेगा जब उस पर आपकी अपनी कुंजी से हस्ताक्षर हों।",
+  "This build has no key for updates. See packaging/README.md.": "इस बिल्ड में अपडेट की कुंजी नहीं है। packaging/README.md देखें।",
+  "Where new versions are, a folder or an https address": "नए संस्करण कहाँ हैं, फ़ोल्डर या https पता",
+  "{0} of {1} fetched": "{1} में से {0} आ गया",
+  "Looking for a new version.": "नया संस्करण खोजा जा रहा है।",
+  "Version {0}": "संस्करण {0}",
+  "Restart with version {0}": "संस्करण {0} के साथ फिर शुरू करें",
+  "Download it": "डाउनलोड करें",
+  "Look now": "अभी देखें",
+  "Go back to version {0}": "संस्करण {0} पर लौटें",
+  "Go back to version {0}?": "संस्करण {0} पर लौटें?",
+  "The program restarts. Your files and settings stay as they are. An older version may not know settings made since.": "प्रोग्राम फिर शुरू होगा। आपकी फ़ाइलें और सेटिंग वैसी ही रहेंगी। पुराना संस्करण बाद में जोड़ी गई सेटिंग शायद न पहचाने।",
+  "Fetch new versions and install them when I quit": "नए संस्करण लाएँ और बंद करने पर लगाएँ",
+  "Looks once a day.": "दिन में एक बार देखता है।"
 }
