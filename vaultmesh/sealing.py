@@ -25,11 +25,11 @@ MIN_PASSPHRASE = 8
 SCRYPT = {"n": 1 << 16, "r": 8, "p": 1, "maxmem": 128 * 1024 * 1024, "dklen": 32}
 
 
-class WrongPassphrase(Exception):
+class WrongPassphrase(ValueError):
     pass
 
 
-class Tampered(Exception):
+class Tampered(OSError):
     pass
 
 

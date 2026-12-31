@@ -93,7 +93,10 @@ function ask({ title, text, fields = [], ok = "OK", danger = false }) {
       h("div.row", h("button" + (danger ? ".danger" : ".main"), { value: "ok" }, ok), h("button.plain", { value: "", type: "button", onclick: () => d.close("") }, "Cancel")));
     d.replaceChildren(form);
     d.returnValue = "";
-    d.onclose = () => resolve(d.returnValue === "ok" ? inputs.map((i) => i.value) : null);
+    d.onclose = () => {
+      resolve(d.returnValue === "ok" ? inputs.map((i) => i.value) : null);
+      d.replaceChildren();  // passphrases must not linger in the page
+    };
     d.showModal();
     if (inputs[0]) {
       inputs[0].focus();
@@ -108,7 +111,7 @@ function ask({ title, text, fields = [], ok = "OK", danger = false }) {
 let S = null;                       // latest state from the engine
 let space = "files";                // current workspace
 const F = { path: "/", rows: [], sel: new Set(), at: 0, query: "", clip: null, seen: null, preview: null };
-let trashRows = [], chats = null;
+let trashRows = [], chats = null, chatsTurn = 0;
 const memo = new Map();
 
 const SPACES = [["files", "Files"], ["trash", "Trash"], ["sources", "Channels"], ["settings", "Settings"], ["log", "Log"]];
@@ -161,7 +164,7 @@ function go(to) {
 let lastStats = "";
 function receive(state) {
   S = state;
-  const stats = JSON.stringify([S.stats, S.sync.at, S.status]);
+  const stats = JSON.stringify([S.revision, S.status]);
   if (stats !== lastStats && S.status === "ready") {
     lastStats = stats;
     load();
@@ -179,21 +182,22 @@ function connect() {
 // ---------------------------------------------------------------- status bar
 
 function drawBar() {
-  const ready = S.status === "ready";
+  const ready = S.status === "ready" && !S.vault.locked;
   const d = S.drive;
-  region("bar", [ready, space, d.mounted, d.busy, S.sync.pending, S.sync.error, S.offline, S.vault, S.stats.trashed > 0, S.demo], () => {
+  const bar = region("bar", [ready, space, d.mounted, d.busy, S.sync.pending, S.sync.error, S.offline, S.vault, S.stats.trashed > 0, S.demo], () => {
     const el = h("header", { id: "bar" },
       ready && h("nav", { "aria-label": "Workspaces" }, SPACES.map(([id, label], i) =>
         h("button", { onclick: () => go(id), "aria-current": space === id && "page", title: `Press ${i + 1}` }, label))),
       ready && h("button.find", { onclick: openPalette }, h("span", "Search files or run a command"), h("kbd", "Ctrl K")),
       ready && h("button.seg", { onclick: driveClick, title: d.mounted ? "Open in File Explorer" : "Drive settings" },
         d.busy || (d.mounted ? `Drive ${d.mounted}` : "Drive off")),
-      ready && S.vault.exists && h("span.seg.opt", S.vault.locked ? "Vault locked" : S.vault.seal ? "Sealing uploads" : "Not sealing"),
+      ready && S.vault.exists && h("span.seg.opt", S.vault.seal ? "Sealing uploads" : "Not sealing"),
       ready && h("button.seg.opt", { onclick: () => act("sync", {}, "Synced"), title: "Sync now", class: S.sync.error ? "bad" : "" },
         S.offline ? "Offline" : S.sync.error ? "Sync problem" : S.sync.pending ? "Saving list" : "In sync"),
       S.demo && h("span.seg.opt", "Demo"));
     return el;
   });
+  if (!bar.isConnected) $("#bar").replaceWith(bar);
 }
 
 function driveClick() {
@@ -458,9 +462,9 @@ function plan() {
     const spots = pack(shown.map((x) => x.w), el.clientWidth, el.clientHeight);
     el.replaceChildren(...shown.map(({ r, i }, k) => {
       const [x, y, w, ht] = spots[k];
-      const b = h("button.box", { "--paint": paint(r), title: `${r.name}${r.dir ? "" : `, ${size(r.size)}`}`, tabIndex: -1,
+      const b = h("button.box", { "--paint": r.dir ? "var(--bay, var(--rail))" : paint(r), "--lines": Math.max(1, Math.floor((ht - 12) / 17)), title: `${r.name}${r.dir ? "" : `, ${size(r.size)}`}`, tabIndex: -1,
         class: (F.sel.has(r.path) ? "on " : "") + (F.fresh?.has(r.id) ? "new" : ""),
-        onclick: (e) => choose(i, e), ondblclick: () => activate(r) }, w > 46 && ht > 26 && h("span", r.name));
+        onclick: (e) => choose(i, e), ondblclick: () => activate(r) }, w > 46 && ht > 28 && h("span", r.name));
       Object.assign(b.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${ht}px` });
       return b;
     }));
@@ -588,7 +592,7 @@ async function loadChats() {
     chats = r.ok ? await r.json() : [];
     if (!r.ok) toast("Could not load your chats.", true);
   } catch { chats = []; }
-  memo.delete("sources");
+  chatsTurn++;
   draw();
 }
 
@@ -615,7 +619,7 @@ function folderTile() {
 let chatFilter = "";
 function importTile() {
   const I = S.imports, s = S.settings;
-  return region("sources", [I.running, I.at, I.count, s.import_auto, s.import_mode, s.import_minutes, s.import_time, chats === null], () => {
+  return region("sources", [I.running, I.at, I.count, s.import_auto, s.import_mode, s.import_minutes, s.import_time, chatsTurn], () => {
     const picks = new Set((chats || []).filter((c) => c.importing).map((c) => c.chat));
     const list = h("div.chats");
     const fill = () => list.replaceChildren(...(chats || []).filter((c) => !c.folder && c.title.toLowerCase().includes(chatFilter)).map((c) =>
@@ -627,7 +631,7 @@ function importTile() {
       h("p", I.running ? `Importing ${I.running.title || ""}: ${count(I.running.count, "new file")}.` : I.at ? `Last import ${when(I.at)}, from ${count(I.count, "chat")}.` : "Pick chats, then import."),
       chats && chats.length > 12 && h("input", { placeholder: "Filter chats", value: chatFilter, oninput: (e) => { chatFilter = e.target.value.toLowerCase(); fill(); } }),
       chats ? list : h("p.dim", "Loading your chats."),
-      h("div.row", button("Save and import", async () => { if (await act("import-from", { chats: [...picks] })) await act("import-now"); }, "main", { disabled: !!I.running || !chats })),
+      h("div.row", button("Save and import", async () => { if (await act("import-from", { chats: [...picks] })) { await act("import-now"); await loadChats(); } }, "main", { disabled: !!I.running || !chats })),
       check("Import new files automatically", null, s.import_auto, (on) => set({ import_auto: on })),
       s.import_auto && h("div.row",
         h("label.field", h("span", "When"), select([["interval", "Regularly"], ["daily", "Once a day"]], s.import_mode, (v) => set({ import_mode: v }))),

@@ -22,7 +22,7 @@ desktop = ["pywebview>=5.3", "pystray>=0.19", "pillow>=10"]
 vaultmesh = "vaultmesh.__main__:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.7"]
+dev = ["pytest>=8", "playwright>=1.48", "pytest-asyncio>=0.24", "ruff>=0.7"]
 
 [build-system]
 requires = ["hatchling"]

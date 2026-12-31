@@ -1,0 +1,185 @@
+"""Signing in, resuming, losing and leaving an account, with a pretend Telegram."""
+
+import asyncio
+
+import pytest
+from conftest import read, stream, until
+
+from vaultmesh import engine as E
+from vaultmesh.carrier import SignedOut
+from vaultmesh.carrier.local import LocalCarrier
+
+KEY = ("1234567", "ab" * 16)
+
+
+class Account(LocalCarrier):
+    """Class attributes play the part of Telegram's servers."""
+    user, two_step, valid, down = 1, False, True, 0
+    session = "secret-session"
+
+    async def connect(self):
+        if type(self).down:
+            type(self).down -= 1
+            raise ConnectionError("no network")
+
+    async def me(self):
+        return {"id": self.user, "name": "U", "username": "", "phone": ""} if self.valid else None
+
+    async def qr(self, show):
+        show("tg://login?token=x", 1.0)
+        await self.scanned.wait()
+        return self.two_step
+
+    async def send_code(self, phone):
+        type(self).phone = phone
+
+    async def enter_code(self, code):
+        if code != "111":
+            raise ValueError("The phone code entered was invalid")
+        return self.two_step
+
+    async def enter_password(self, password):
+        assert password == "pw"
+
+    async def open_hold(self, saved):
+        return {"id": 1, "hash": 2}
+
+    async def sign_out(self):
+        type(self).valid = False
+
+
+@pytest.fixture
+async def start(tmp_path, monkeypatch):
+    Net = type("Net", (Account,), {"scanned": asyncio.Event()})
+    monkeypatch.setattr(E.Engine, "_client", lambda self, session=None: Net(tmp_path / "net"))
+    made = []
+
+    async def make(name="pc"):
+        e = E.Engine(tmp_path / name)
+        e.config.update(auto_mount=False)
+        made.append(e)
+        await e.start()
+        return e
+    make.net = Net
+    yield make
+    for e in made:
+        await e.stop()
+
+
+async def ready(e):
+    await until(lambda: e.status == "ready")
+
+
+async def test_qr_with_two_step_then_resume(start, tmp_path):
+    start.net.two_step = True
+    e = await start()
+    for bad in (("x", KEY[1]), (KEY[0], "zz")):
+        with pytest.raises(ValueError):
+            await e.set_app_key(*bad)
+    await e.set_app_key(*KEY)
+    await e.begin_qr()
+    await until(lambda: e.qr)
+    start.net.scanned.set()
+    await until(lambda: e.status == "password")
+    await e.enter_password("pw")
+    await ready(e)
+    await e.receive("/f", stream(b"data"), 4)
+    await e.stop()
+    saved = (tmp_path / "pc" / "config.json").read_text()
+    assert "secret-session" not in saved and KEY[1] not in saved
+    again = await start()
+    await ready(again)
+    assert await read(again, "/f") == b"data"
+
+
+async def test_phone_sign_in(start):
+    e = await start()
+    await e.set_app_key(*KEY)
+    with pytest.raises(ValueError):
+        await e.begin_phone("123")
+    await e.begin_phone("0091 98765-43210")
+    assert start.net.phone == "+919876543210"
+    with pytest.raises(ValueError):
+        await e.enter_code("000")
+    await e.enter_code(" 111 ")
+    await ready(e)
+
+
+async def test_offline_start_keeps_trying(start, monkeypatch):
+    e = await start()
+    await e.set_app_key(*KEY)
+    await e.begin_phone("+919876543210")
+    await e.enter_code("111")
+    await e.stop()
+    start.net.down = 3
+    real = asyncio.sleep
+    monkeypatch.setattr(E.asyncio, "sleep", lambda s: real(min(s, 0.01)))
+    e = await start()
+    await ready(e)
+    assert start.net.down == 0 and not e.offline
+
+
+async def test_ended_session_asks_to_sign_in_but_keeps_the_list(start):
+    e = await start()
+    await e.set_app_key(*KEY)
+    await e.begin_phone("+919876543210")
+    await e.enter_code("111")
+    await e.receive("/f", stream(b"x"), 1)
+
+    async def ended():
+        raise SignedOut("Telegram ended this session.")
+    e.spawn(ended(), "x")
+    await until(lambda: e.status == "signed-out")
+    assert e.config["session"] is None and e.manifest.find("/f")
+    await e.begin_phone("+919876543210")
+    await e.enter_code("111")
+    assert e.status == "ready" and await read(e, "/f") == b"x"
+
+
+async def test_sign_out_saves_the_list_first(start):
+    e = await start()
+    await e.set_app_key(*KEY)
+    await e.begin_phone("+919876543210")
+    await e.enter_code("111")
+    await e.receive("/f", stream(b"x"), 1)
+    await e.sign_out()
+    assert not e.manifest.files() and e.config["session"] is None and e.status == "signed-out"
+    start.net.valid = True
+    await e.begin_phone("+919876543210")
+    await e.enter_code("111")
+    assert await read(e, "/f") == b"x"
+
+
+async def test_another_account_starts_clean(start):
+    e = await start()
+    await e.set_app_key(*KEY)
+    await e.begin_phone("+919876543210")
+    await e.enter_code("111")
+    await e.receive("/f", stream(b"x"), 1)
+    await e._dropped("ended")
+    start.net.user = 2
+    for f in (e.config.root.parent / "net" / "hold").glob("*"):
+        f.unlink()
+    await e.begin_phone("+919876543210")
+    await e.enter_code("111")
+    assert e.status == "ready" and not e.manifest.files()
+
+
+async def test_cancel_sign_in(start):
+    e = await start()
+    await e.set_app_key(*KEY)
+    await e.begin_qr()
+    await until(lambda: e.qr)
+    await e.cancel_login()
+    assert e.status == "signed-out" and e.qr is None and e.carrier is None
+
+
+async def test_background_chores_publish_changes(start, monkeypatch):
+    monkeypatch.setattr(E, "PUSH_DELAY", 0)
+    e = await start()
+    await e.set_app_key(*KEY)
+    await e.begin_phone("+919876543210")
+    await e.enter_code("111")
+    await e.receive("/f", stream(b"x"), 1)
+    await until(lambda: not e.manifest.local("dirty"), 8)
+    assert len(await e.carrier.snapshots(0)) == 1

@@ -13,14 +13,16 @@ from pathlib import Path
 
 import aiohttp
 
+from . import config
+
 RCLONE = "https://downloads.rclone.org"
 EXE = "rclone.exe" if sys.platform == "win32" else "rclone"
 
 
 def rclone_path(root: Path) -> Path | None:
-    own = root / "bin" / EXE
-    if own.exists():
-        return own
+    for own in (root / "bin" / EXE, config.home() / "bin" / EXE):
+        if own.exists():
+            return own
     found = shutil.which("rclone")
     return Path(found) if found else None
 

@@ -1,1 +1,9 @@
-Copyright (c) 2026 Utkarsh Patel
+Copyright (c) 2026 Utkarsh Patel. All rights reserved.
+
+This is private software for the author's personal use. No permission is granted to copy, modify,
+distribute or sell it. It is provided as is, without warranty of any kind; the author is not liable
+for lost data.
+
+Third-party programs and libraries it uses keep their own licences: Telethon, aiohttp, cryptography,
+cryptg, segno, pywebview, pystray, Pillow, rclone (MIT) and WinFsp (GPLv3 with FLOSS exception).
+rclone and WinFsp are downloaded from their publishers and are not part of this repository.

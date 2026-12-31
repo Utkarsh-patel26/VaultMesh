@@ -7,6 +7,7 @@ import logging
 import time
 import traceback
 import uuid
+import zlib
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import suppress
@@ -71,6 +72,7 @@ class Engine:
         self.locked = False
         self.sync_error = ""
         self.importing: dict | None = None
+        self.revision = 0            # grows whenever the file tree changes
         self.transfers: dict[str, Transfer] = {}
         self.lines: deque[dict] = deque(maxlen=400)
         self.listeners: set = set()
@@ -104,6 +106,7 @@ class Engine:
             wake()
 
     def _changed(self) -> None:
+        self.revision += 1
         self.manifest.set_local("dirty", True)
         self._due["push"] = time.monotonic() + PUSH_DELAY
         self.emit()
@@ -130,7 +133,7 @@ class Engine:
         c = self.config
         return {
             "status": self.status, "offline": self.offline, "demo": self.demo, "user": self.user, "qr": self.qr,
-            "has_key": bool(c["api_id"] and c["api_hash"]), "stats": self.manifest.stats(),
+            "revision": self.revision, "has_key": bool(c["api_id"] and c["api_hash"]), "stats": self.manifest.stats(),
             "drive": self.drive.view(),
             "transfers": [t.view() for t in self.transfers.values()] + self.drive.queue_view(),
             "vault": {"exists": self.has_vault, "locked": self.locked, "seal": c["seal_uploads"]},
@@ -182,11 +185,16 @@ class Engine:
                 await self._aboard()
                 return
             except (TimeoutError, OSError):  # no network yet: the session is still good
+                self.status = "connecting"
                 await carrier.close()
                 self.offline = True
                 self.emit()
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 60)
+            except Exception:
+                await carrier.close()
+                self.carrier, self.status = None, "signed-out"
+                raise
 
     async def _dropped(self, why: str) -> None:
         self.log(why, error=True)
@@ -277,7 +285,13 @@ class Engine:
             self.manifest.wipe()  # another account's files have no place here
             self.config.update(hold=None, master_key=None, seal_uploads=False)
         self.config.update(session=self.carrier.session, account=self.user["id"])
-        await self._aboard()
+        try:
+            await self._aboard()
+        except (TimeoutError, OSError) as e:  # signed in, but the connection failed right after
+            self.fail("Could not open your files yet", e)
+            await self.carrier.close()
+            self.carrier = None
+            self._login = self.spawn(self._resume(), "Could not sign in")
 
     async def _aboard(self) -> None:
         """Signed in: open the main channel, catch up with other computers, start chores, mount."""
@@ -425,7 +439,10 @@ class Engine:
                 return None
             self._foreign_vault = None
             body = sealing.open_blob(master, body)
-        return json.loads(gzip.decompress(body))
+        try:
+            return json.loads(gzip.decompress(body))
+        except (EOFError, zlib.error) as e:
+            raise ValueError("The saved file list is damaged.") from e
 
     async def pull(self) -> bool:
         """Merge every snapshot we have not seen. Returns True if others lack something we have."""
@@ -454,6 +471,7 @@ class Engine:
             self.manifest.set_local("snapshot", msg)
             self.manifest.set_local("merged", [*self.manifest.local("merged", []), msg])
             if changed:
+                self.revision += 1
                 self.log("Changes from another computer arrived.")
         self._check_lock()
         self.sync_error = ""

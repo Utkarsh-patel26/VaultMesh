@@ -1,0 +1,195 @@
+"""Drives the interface in a real browser (installed Chrome or Edge). Set SHOTS=folder to keep screenshots."""
+
+import io
+import os
+import random
+
+import pytest
+from conftest import stream, until
+
+from vaultmesh.server import Server
+
+pw = pytest.importorskip("playwright.async_api")
+
+
+async def png(seed):
+    from PIL import Image
+    r = random.Random(seed)
+    im = Image.effect_mandelbrot((480, 320), (-2 + r.random(), -1, .5, 1), 60).convert("RGB")
+    out = io.BytesIO()
+    im.save(out, "PNG")
+    return out.getvalue()
+
+
+@pytest.fixture
+async def page(boat):
+    e = await boat("Utkarsh")
+    r = random.Random(1)
+    for path, n in (("/Lectures/week 1.mp4", 900_000), ("/Trips/a.txt", 5), ("/Invoices/march.pdf", 9000),
+                    ("/Himalaya drone.mp4", 6_200_000), ("/Interstellar score.flac", 2_400_000), ("/Thesis draft.pdf", 700_000),
+                    ("/backup-2026-04.zip", 3_900_000), ("/setup.exe", 1_300_000), ("/budget.xlsx", 60_000), ("/notes.md", 0)):
+        data = r.randbytes(n) if n else b"# Packing list\n\n- passport\n- charger\n"
+        await e.receive(path, stream(data), len(data))
+    for i, name in enumerate(("Ridge at dawn.png", "Camp.png")):
+        data = await png(i)
+        await e.receive(f"/{name}", stream(data), len(data))
+    s = Server(e)
+    await s.start()
+    async with pw.async_playwright() as p:
+        for channel in ("chrome", "msedge"):
+            try:
+                b = await p.chromium.launch(channel=channel)
+                break
+            except pw.Error:
+                continue
+        else:
+            pytest.skip("no Chrome or Edge")
+        pg = await b.new_page(viewport={"width": 1280, "height": 800})
+        pg.set_default_timeout(6000)
+        pg.problems = []
+        pg.on("pageerror", lambda x: pg.problems.append(str(x)))
+        pg.on("console", lambda m: m.type == "error" and "412" not in m.text and "400" not in m.text and pg.problems.append(m.text))
+        pg.engine, pg.server = e, s
+        await pg.goto(s.url)
+        await pg.wait_for_selector("nav, .brand")
+        yield pg
+        await b.close()
+        assert not pg.problems
+    await s.stop()
+
+
+async def holds(page, js):
+    for _ in range(100):  # wait_for_function needs eval, which our security policy forbids
+        if await page.evaluate(js):
+            return
+        await page.wait_for_timeout(50)
+    raise AssertionError(js)
+
+
+async def shot(page, name):
+    if d := os.environ.get("SHOTS"):
+        await page.wait_for_timeout(500)
+        await page.screenshot(path=f"{d}/{name}.png")
+
+
+async def test_files(page, tmp_path):
+    e = page.engine
+    await page.wait_for_selector(".item >> text=notes.md")
+    assert await page.locator(".box").count() == 12
+    await page.click(".item >> text=Ridge at dawn.png")
+    await holds(page, "document.querySelector('.view img')?.naturalWidth === 480")
+    await shot(page, "files")
+    await page.click(".item >> text=notes.md")
+    await page.wait_for_selector(".view pre >> text=passport")
+    # upload through the picker, twice: the second one is kept beside the first
+    f = tmp_path / "hello world.txt"
+    f.write_text("hi")
+    for _ in range(2):
+        await page.set_input_files("#pick", f)
+    await page.wait_for_selector(".item >> text=hello world (2).txt")
+    # keyboard: new folder, rename, move into it, delete, restore
+    await page.click(".item >> text=hello world.txt")
+    await page.keyboard.press("F2")
+    await page.keyboard.type("renamed")
+    await page.keyboard.press("Enter")
+    await page.wait_for_selector(".item >> text=renamed.txt")
+    await page.click(".item >> text=renamed.txt")
+    await page.keyboard.press("Control+x")
+    await page.dblclick(".item >> text=Trips")
+    await page.wait_for_selector(".item >> text=a.txt")
+    await page.keyboard.press("Control+v")
+    await page.wait_for_selector(".item >> text=renamed.txt")
+    assert e.manifest.find("/Trips/renamed.txt")
+    await page.keyboard.press("Control+a")
+    await page.keyboard.press("Delete")
+    await page.wait_for_selector("text=This folder is empty")
+    await shot(page, "empty")
+    await page.keyboard.press("2")
+    await page.locator(".item", has_text="renamed.txt").get_by_role("button", name="Restore").click()
+    await until(lambda: e.manifest.find("/Trips/renamed.txt"))
+    await shot(page, "trash")
+    # dragging a row onto a folder moves it
+    await page.keyboard.press("1")
+    await page.keyboard.press("Backspace")
+    await page.drag_and_drop(".item:has-text('budget.xlsx')", ".item:has-text('Invoices')")
+    await until(lambda: e.manifest.find("/Invoices/budget.xlsx"))
+    # palette finds files anywhere
+    await page.keyboard.press("Control+k")
+    await page.keyboard.type("march")
+    await page.wait_for_selector("#palette li >> text=march.pdf")
+    await shot(page, "palette")
+    await page.keyboard.press("Enter")
+    await page.wait_for_selector(".item.on >> text=march.pdf")
+    # name clash is reported, not swallowed
+    await page.keyboard.press("n")
+    await page.keyboard.type("march.pdf")
+    await page.keyboard.press("Enter")
+    await page.wait_for_selector(".toast.bad >> text=already exists")
+
+
+async def test_workspaces_vault_and_themes(page):
+    e = page.engine
+    await page.keyboard.press("3")
+    await page.wait_for_selector("text=Import from chats")
+    await e.carrier.put("me", "from phone.jpg", "", None, stream(b"x"))
+    await page.click(".chat >> text=Saved Messages")
+    await page.click("text=Save and import")
+    await until(lambda: e.manifest.find("/Telegram/Saved Messages/Photos/from phone.jpg"))
+    await shot(page, "channels")
+    await page.keyboard.press("4")
+    await page.click("text=Create vault")
+    await page.fill("dialog input >> nth=0", "a long passphrase")
+    await page.fill("dialog input >> nth=1", "a long passphrase")
+    await page.click("dialog button.main")
+    await page.wait_for_selector("text=Change passphrase")
+    assert e.config["seal_uploads"]
+    await shot(page, "settings")
+    for theme in ("Fog", "Rust", "Kelp", "Aurora"):
+        await page.click(f".themes >> text={theme}")
+        await holds(page, f"document.body.dataset.theme === '{theme.lower()}'")
+        await page.keyboard.press("1")
+        await shot(page, f"theme-{theme.lower()}")
+        await page.keyboard.press("4")
+    e.config.update(master_key=None)
+    e._check_lock()
+    e.emit()
+    await page.fill("input[type=password]", "wrong passphrase")
+    await page.keyboard.press("Enter")
+    await page.wait_for_selector(".toast.bad")
+    await page.fill("input[type=password]", "a long passphrase")
+    await page.keyboard.press("Enter")
+    await page.wait_for_selector("nav")
+    await page.keyboard.press("5")
+    await page.wait_for_selector(".log >> text=Vault unlocked")
+    await shot(page, "log")
+
+
+async def test_sign_in_screens(page):
+    e = page.engine
+    e.status = "signed-out"
+    e.emit()
+    await page.fill(".tile input >> nth=0", "12")
+    await page.fill("input[type=password]", "zz")
+    await page.click("text=Save key")
+    await page.wait_for_selector(".toast.bad >> text=api_id")
+    await shot(page, "key")
+    await page.fill(".tile input >> nth=0", "1234567")
+    await page.fill("input[type=password]", "0" * 32)
+    await page.click("text=Save key")
+    await page.wait_for_selector("text=Show QR code")
+    e.status, e.qr = "qr", {"url": "tg://login?token=abc", "expires": 1}
+    e.emit()
+    await holds(page, "document.querySelector('.qr img')?.naturalWidth > 0")
+    await shot(page, "qr")
+    for status, text in (("code", "Enter the code"), ("password", "Enter your Telegram password"), ("connecting", "Signing in")):
+        e.status, e.qr = status, None
+        e.emit()
+        await page.wait_for_selector(f"h1 >> text={text}")
+    e.status = "ready"
+
+
+async def test_small_window(page):
+    await page.set_viewport_size({"width": 480, "height": 860})
+    await page.wait_for_selector(".item")
+    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    await shot(page, "small")

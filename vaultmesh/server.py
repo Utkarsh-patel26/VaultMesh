@@ -2,6 +2,7 @@
 
 import asyncio
 import hmac
+import io
 import re
 import secrets
 import time
@@ -181,8 +182,9 @@ class Server:
     async def qr(self, request):
         if not self.e.qr:
             raise web.HTTPNotFound
-        svg = segno.make(self.e.qr["url"], error="m").svg_inline(scale=8, border=2, dark="#000", light="#fff")
-        return web.Response(text=svg, content_type="image/svg+xml")
+        svg = io.BytesIO()
+        segno.make(self.e.qr["url"], error="m").save(svg, kind="svg", scale=8, border=2, dark="#000", light="#fff")
+        return web.Response(body=svg.getvalue(), content_type="image/svg+xml")
 
     # ------------------------------------------------------------ doing
 
