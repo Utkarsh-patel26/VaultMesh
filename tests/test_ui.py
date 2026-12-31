@@ -706,3 +706,22 @@ async def test_updates(page):
     await until(lambda: page.engine.config["update_from"] == "https://example.org/releases")
     await page.click("text=Go back to version 0.0.9")
     await page.wait_for_selector("text=Your files and settings stay as they are.")
+
+
+async def test_quick_typing_in_search(page):
+    """An answer for the first letters that comes late must not decide what Enter opens."""
+    await page.engine.receive("/Trips/mine.txt", stream(b"x"), 1)  # the newest with an m
+    await page.evaluate("""() => {
+      const json = Response.prototype.json;
+      Response.prototype.json = async function () {
+        const out = await json.call(this), late = { "q=m": 300, "q=march": 700 }[this.url.split("?")[1]];
+        if (late) await new Promise((r) => setTimeout(r, late));
+        return out;
+      };
+    }""")
+    await page.keyboard.press("Control+k")
+    await page.keyboard.type("march")
+    await page.wait_for_timeout(450)
+    assert not await page.locator("#palette li >> text=mine.txt").count()
+    await page.keyboard.press("Enter")
+    await page.wait_for_selector(".item.on >> text=march.pdf")

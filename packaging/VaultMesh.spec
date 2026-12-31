@@ -15,7 +15,6 @@ icons = here.parent / "shell/overlay/build/VaultMeshIcons.dll"
 analysis = Analysis(
     [str(here / "launch.py")],
     pathex=[str(root)],
-    binaries=[],
     datas=assets,
     binaries=[(str(icons), ".")] if icons.is_file() else [],
     hiddenimports=["av", "pypdf", "webview", "pystray", "cryptg", "watchfiles", "apsw"],

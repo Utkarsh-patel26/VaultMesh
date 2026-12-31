@@ -977,16 +977,18 @@ function openPalette() {
     show();
     if (!q) return;
     const r = await fetch(`/api/list?q=${encodeURIComponent(q)}`);
-    if (mine !== turn || !r.ok) return;
+    if (!r.ok) return;
     const { rows } = await r.json();
+    if (mine !== turn) return;
     items = [...items, ...rows.slice(0, 12).map((x) => [x.name, () => (x.dir ? open(x.path) : open(parent(x.path)).then(() => choose(F.rows.findIndex((y) => y.path === x.path)))), parent(x.path)]),
       rows.length && [`Show all results for "${q}"`, () => search(q)]].filter(Boolean);
     show();
   };
-  input.oninput = update;
+  let latest = null;
+  input.oninput = () => { latest = update().catch(() => {}); };
   input.onkeydown = (e) => {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); at = (at + (e.key === "ArrowDown" ? 1 : -1) + items.length) % (items.length || 1); show(); }
-    if (e.key === "Enter") { e.preventDefault(); run(at); }
+    if (e.key === "Enter") { e.preventDefault(); const was = turn; Promise.resolve(latest).then(() => was === turn && d.open && run(at)); }  // the list may still be on its way
   };
   d.replaceChildren(input, list);
   d.showModal();
