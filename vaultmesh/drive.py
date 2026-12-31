@@ -306,6 +306,16 @@ class Drive:
         if self.mounted and not self._direct and any("/" + q["name"] == path for q in await self._pending()):
             await asyncio.to_thread(Path(self.mounted + path).unlink, missing_ok=True)
 
+    def open_file(self, path: str) -> None:
+        """With the program this computer uses for such files."""
+        if not self.mounted:
+            raise ValueError("Mount the drive first. Other programs open files through it.")
+        full = self.mounted + path.replace("/", "\\") if WINDOWS else self.mounted + path
+        if WINDOWS:
+            os.startfile(full)
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", full])
+
     def open_in_files(self) -> None:
         if not self.mounted:
             raise ValueError("The drive is not mounted.")

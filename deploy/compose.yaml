@@ -1,0 +1,15 @@
+services:
+  vaultmesh:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 90s
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - state:/state
+volumes:
+  state:

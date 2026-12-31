@@ -2,6 +2,7 @@
 
 import asyncio
 import gzip
+import hashlib
 import json
 import logging
 import shutil
@@ -17,7 +18,7 @@ from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from . import chunks, rebuild, retention, sealing, sorter
+from . import chunks, media, providers, rebuild, retention, sealing, sorter
 from .backup import Backups
 from .cargo import NO_INTERNET, BlockCache, Cargo, Locked
 from .carrier import MARK, SNAPSHOT, Gone, SignedOut
@@ -30,6 +31,7 @@ from .harbor import Harbor
 from .history import History
 from .manifest import Manifest, Node, NotFound, WrongKind, content, ref, safe_name, split
 from .offline import Offline
+from .reader import StoredFile
 from .session import screen_locked
 
 MAGIC = b"STOW1\n"
@@ -88,6 +90,7 @@ class Engine:
         self.drive = Drive(self)
         self.offline_files = Offline(self, self.config.cache_root / "offline")
         self.history = History(self)
+        self.shelf = media.Shelf(self.config.cache_root / "shelf", self._disk_key())
         self.backups = Backups(self)
         self.paused = False          # every upload waits
         self.touched = time.monotonic()
@@ -179,6 +182,7 @@ class Engine:
     def state(self) -> dict:
         c = self.config
         return {
+            "providers": providers.names(self.config.root) if self.status == "signed-out" else [], "provider": (c["provider"] or {}).get("name"),
             "status": self.status, "offline": self.offline, "demo": self.demo, "user": self.user, "qr": self.qr,
             "revision": self.revision, "has_key": bool(c["api_id"] and c["api_hash"]), "stats": self.manifest.stats(),
             "drive": self.drive.view(),
@@ -214,8 +218,32 @@ class Engine:
             self.carrier = LocalCarrier(self.config.root / "demo-telegram")
             self.user = {"id": 0, "name": "Demo", "username": "", "phone": ""}
             await self._aboard()
+        elif self.config["provider"]:
+            self._login = self.spawn(self._use_provider(self.config["provider"]), "Could not open the storage")
         elif self.config["session"] and self.config["api_id"]:
             self._login = self.spawn(self._resume(), "Could not sign in")
+
+    async def _use_provider(self, choice: dict) -> None:
+        self.status = "connecting"
+        self.emit()
+        try:
+            self.carrier = await providers.make(self.config.root, choice["name"], choice.get("options", {}))
+            self.user = {"id": 0, "name": choice.get("label") or choice["name"], "username": "", "phone": ""}
+            await self._aboard()
+        except Exception:
+            self.status, self.user = "signed-out", None
+            raise
+
+    async def use_provider(self, name: str, options: dict) -> None:
+        """Store files somewhere other than Telegram. Each data folder belongs to one place."""
+        if self.demo or self.status not in ("signed-out", "qr", "code"):
+            raise ValueError("Sign out before choosing another storage.")
+        if self.config["account"] is not None or self.manifest.files():
+            raise ValueError("This data folder belongs to a Telegram account. Start with --data and another folder.")
+        await self.cancel_login()
+        choice = {"name": name, "options": options, "label": options.get("path") or options.get("remote") or name}
+        await self._use_provider(choice)
+        self.config.update(provider=choice)
 
     def _client(self, session: str | None = None):
         from .carrier.telegram import TelegramCarrier
@@ -360,7 +388,7 @@ class Engine:
         """Signed in: open the main channel, catch up with other computers, start chores, mount."""
         self.status = "connecting"
         self.emit()
-        if not self.demo and not self.offline:
+        if not self.demo and not self.config["provider"] and hasattr(self.carrier, "open_hold") and not self.offline:
             hold = await self.carrier.open_hold(self.config["hold"])
             self.config.update(hold=hold)
             self.manifest.set_local("user", self.user)
@@ -408,12 +436,14 @@ class Engine:
         await self.offline_files.clear()
         self.config.update(backups=[])
         shutil.rmtree(self.history.folder, ignore_errors=True)
-        if self.carrier and not self.demo:
+        if self.carrier and hasattr(self.carrier, "sign_out"):
             await self.carrier.sign_out()
+        elif self.carrier:
+            await self.carrier.close()
         self.carrier = None
         self.manifest.wipe()
         self.cache.clear()
-        self.config.update(session=None, account=None, hold=None, master_key=None, seal_uploads=False)
+        self.config.update(session=None, account=None, hold=None, master_key=None, seal_uploads=False, provider=None)
         self.status, self.user, self.locked, self._foreign_vault = "signed-out", None, False, None
         self.log("Signed out. Your files stay on Telegram.")
 
@@ -1220,6 +1250,54 @@ class Engine:
         self.log(f"Merged {merged} duplicate(s), {freed / 1048576:.1f} MB freed on Telegram.")
         return {"merged": merged, "freed": freed}
 
+    def _seen(self, node) -> str:
+        return hashlib.sha256(repr(content(node)).encode()).hexdigest()
+
+    async def film(self, node) -> dict:
+        """Streams inside a film, and which of its subtitles are ready."""
+        if not media.available():
+            return {"subtitles": [], "audio": [], "video": [], "quick": False}
+        name = "tracks:" + self._seen(node)
+        if (about := self.shelf.get(name)) is None:
+            about = await asyncio.to_thread(media.tracks, StoredFile(self, node, asyncio.get_running_loop(), 256 << 10))
+            self.shelf.put(name, about)
+        for s in about["subtitles"]:
+            s["ready"] = self.shelf.get(f"subs:{self._seen(node)}:{s['index']}") is not None
+        return about
+
+    async def film_subtitles(self, node) -> None:
+        """Take every text subtitle out of a film, once."""
+        wanted = [s["index"] for s in (await self.film(node))["subtitles"] if s["text"] and not s["ready"]]
+        if not wanted or any(t.kind == "subs" and t.path == self.manifest.path_of(node) for t in self.transfers.values()):
+            return
+        t, file = Transfer(self.manifest.path_of(node), "subs", node.size), StoredFile(self, node, asyncio.get_running_loop(), 4 << 20)
+        self.transfers[t.id] = t
+
+        async def follow() -> None:
+            while True:
+                await asyncio.sleep(0.5)
+                t.done = file.fetched
+                self.emit()
+
+        async def run() -> None:
+            follower = asyncio.create_task(follow())
+            try:
+                for index, text in (await asyncio.to_thread(media.subtitles, file, wanted, lambda: t.state == "cancelled")).items():
+                    self.shelf.put(f"subs:{self._seen(node)}:{index}", text)
+            except InterruptedError:
+                pass
+            finally:
+                follower.cancel()
+                self.transfers.pop(t.id, None)
+                self.emit()
+        self.spawn(run(), f"Could not read the subtitles of {node.name}")
+
+    def cancel_kind(self, t: Transfer) -> bool:
+        """Some work ends itself when told."""
+        if t.kind == "subs":
+            t.state = "cancelled"
+        return t.kind == "subs"
+
     def _set_limits(self) -> None:
         if self.cargo:
             self.cargo.up.set(self.config["up_limit_kb"] << 10)
@@ -1231,6 +1309,8 @@ class Engine:
             raise NotFound("That transfer already finished.")
         if t.state == "failed":
             del self.transfers[transfer_id]
+        elif self.cancel_kind(t):
+            pass
         elif t.task:
             t.state = "cancelled"
             t.task.cancel()

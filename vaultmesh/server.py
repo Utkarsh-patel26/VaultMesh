@@ -1,6 +1,7 @@
 """One localhost server: the interface at /, its API at /api, and WebDAV at /dav."""
 
 import asyncio
+import base64
 import hmac
 import io
 import re
@@ -11,13 +12,14 @@ from pathlib import Path
 import segno
 from aiohttp import WSMsgType, web
 
-from . import access, report, retention, sorter, tools
+from . import access, documents, metrics, report, retention, sorter, tools
 from .backup import usual_folders
 from .cargo import Locked
 from .carrier import Gone
 from .dav import Dav, send_file, status_of
 from .engine import Cancelled, Engine
 from .manifest import ManifestError, Node, fold, split_ext
+from .reader import StoredFile
 
 WEB = Path(__file__).parent / "web"
 # Shown inside the app. Anything else (HTML, SVG, ...) is only ever downloaded: it could carry scripts.
@@ -79,6 +81,10 @@ class Server:
         app.router.add_get("/api/live", self.live)
         app.router.add_get("/api/list", self.list)
         app.router.add_get("/api/state", self.state)
+        app.router.add_get("/api/metrics", self.metrics)
+        app.router.add_get("/api/document", self.document)
+        app.router.add_get("/api/member", self.member)
+        app.router.add_get("/api/film", self.film)
         app.router.add_get("/api/file", self.file)
         app.router.add_get("/api/versions", self.versions)
         app.router.add_get("/api/health", self.health)
@@ -174,6 +180,38 @@ class Server:
         s = self.e.state()
         return web.json_response({k: s[k] for k in ("status", "offline", "stats", "transfers", "sync", "paused", "frozen", "drive")})
 
+    async def metrics(self, request):
+        values = self.m.stats() | {"cache_bytes": self.e.cache.bytes, "transfers": len(self.e.transfers)}
+        return web.Response(text=metrics.prometheus(values), headers={"Content-Type": "text/plain; version=0.0.4; charset=utf-8"})
+
+    def _document(self, request) -> Node:
+        n = self.m.need(request.query.get("path", ""))
+        if n.is_dir or n.size > documents.LIMIT:
+            raise ValueError("This file is too large to show here.")
+        return n
+
+    async def document(self, request):
+        """Text, tables or members of a document, as plain data."""
+        n, name = self._document(request), request.query.get("path", "").lower()
+        kind = "tar.gz" if name.endswith((".tar.gz", ".tgz")) else split_ext(name)[1].lstrip(".")
+        file = StoredFile(self.e, n, asyncio.get_running_loop(), 4 << 20)
+        try:
+            return web.json_response(await asyncio.to_thread(documents.preview, file, "zip" if kind == "cbz" else kind))
+        except OSError:
+            raise
+        except Exception:  # noqa: BLE001 - anything may be wrong with a file from outside
+            raise ValueError("This document cannot be shown here.") from None
+
+    async def member(self, request):
+        """One file out of an archive, always as a download."""
+        n, name = self._document(request), request.query["name"]
+        got = await asyncio.to_thread(documents.read_member, StoredFile(self.e, n, asyncio.get_running_loop(), 4 << 20), name)
+        return web.Response(body=base64.b64decode(got["base64"]), content_type="application/octet-stream",
+                            headers={"Content-Disposition": _disposition("attachment", name.rsplit("/", 1)[-1])})
+
+    async def film(self, request):
+        return web.json_response(await self.e.film(self.m.need(request.query.get("path", ""))))
+
     async def live(self, request):
         ws = web.WebSocketResponse(heartbeat=30)
         await ws.prepare(request)
@@ -246,6 +284,10 @@ class Server:
 
     async def subtitle(self, request):
         n = self.m.need(request.query.get("path", ""))
+        if "index" in request.query:
+            if (text := self.e.shelf.get(f"subs:{self.e._seen(n)}:{int(request.query['index'])}")) is None:
+                raise ValueError("Those subtitles are not ready.")
+            return web.Response(text=text, content_type="text/vtt", charset="utf-8")
         if n.is_dir or not n.name.lower().endswith((".srt", ".vtt")) or n.size > 5 << 20:
             raise ValueError("That is not a subtitle file.")
         raw = b"".join([c async for c in self.e.cargo.fetch(n.parts, 0, n.size)])
@@ -441,6 +483,15 @@ class Server:
 
     async def act_restore_list(self, name):
         return await self.e.history.restore(name)
+
+    async def act_film_subtitles(self, path):
+        await self.e.film_subtitles(self.m.need(path))
+
+    async def act_open_file(self, path):
+        await asyncio.to_thread(self.e.drive.open_file, self.m.path_of(self.m.need(path)))
+
+    async def act_use_provider(self, name, options):
+        await self.e.use_provider(name, dict(options))
 
     async def act_folder_as_of(self, path, when):
         return self.e.history.folder_as_of(path, float(when))

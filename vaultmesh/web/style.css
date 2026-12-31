@@ -102,7 +102,7 @@ kbd { font: inherit; font-size: 13px; border: 1px solid var(--rail); border-radi
 #deck.login { place-content: center; grid-template-columns: minmax(0, 470px); overflow: auto; }
 .tile { background: var(--hull); border: 1px solid transparent; border-radius: 8px; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .tile:focus-within { border-color: var(--rail); }
-.pad { padding: 18px; display: grid; gap: 14px; align-content: start; }
+.pad { padding: 18px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-content: start; }
 .pad p { max-width: 62ch; }
 .scroll { overflow: auto; min-height: 0; }
 
@@ -141,6 +141,7 @@ kbd { font: inherit; font-size: 13px; border: 1px solid var(--rail); border-radi
 .tag { font-size: 13px; color: var(--dim); }
 
 /* side tiles */
+.view:focus { outline: none; }
 .view { flex: 1; display: grid; place-items: center; background: var(--sea); margin: 0 12px; border-radius: 4px; overflow: hidden; min-height: 0; }
 .view img, .view video { max-width: 100%; max-height: 100%; object-fit: contain; }
 .view .player { display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; }
@@ -164,7 +165,7 @@ kbd { font: inherit; font-size: 13px; border: 1px solid var(--rail); border-radi
 .themes button[aria-pressed=true] { border-color: var(--signal); }
 .swatch { display: flex; height: 22px; border-radius: 2px; overflow: hidden; }
 .swatch i { width: 14px; }
-.chats { max-height: 380px; overflow: auto; display: grid; gap: 2px; }
+.chats { max-height: 380px; overflow: auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
 .chat { display: flex; gap: 10px; align-items: center; padding: 5px 4px; }
 .chat .name small { display: block; color: var(--dim); font-size: 14px; overflow: hidden; text-overflow: ellipsis; }
 .chat .name small.bad { color: var(--signal); }
@@ -201,3 +202,27 @@ dialog::backdrop { background: #0007; }
   .item { grid-template-columns: 14px minmax(0, 1fr) 84px; } .item > :nth-child(3), .item > :nth-child(5) { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+
+/* documents, and the stage that shows one file over everything */
+.view .doc { place-self: stretch; overflow: auto; padding: 14px 16px; min-width: 0; }
+.view .doc pre { padding: 0; }
+.md { max-width: 74ch; margin: 0 auto; display: grid; gap: 10px; overflow-wrap: anywhere; }
+.md ul, .md ol { margin: 0; padding-left: 24px; }
+.md pre, .md code { font: 13px/1.5 "Cascadia Mono", Consolas, monospace; background: var(--deck); border-radius: 3px; padding: 1px 5px; }
+.md .view pre, .md pre { padding: 10px; white-space: pre-wrap; }
+.md blockquote { margin: 0; padding-left: 12px; border-left: 3px solid var(--rail); color: var(--dim); }
+.md hr { width: 100%; border: 0; border-top: 1px solid var(--rail); }
+.sheet { overflow: auto; margin-top: 10px; }
+.sheet table { border-collapse: collapse; font-size: 14px; }
+.sheet td { border: 1px solid var(--rail); padding: 3px 8px; max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#stage { width: calc(100vw - 32px); height: calc(100vh - 32px); max-width: none; max-height: none; }
+#stage[open] { display: flex; flex-direction: column; }
+#stage .split { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) auto; min-height: 0; padding-bottom: 12px; }
+#stage .queue { width: 260px; overflow: auto; display: grid; align-content: start; padding-right: 12px; }
+#stage .queue button { text-align: left; overflow: hidden; text-overflow: ellipsis; }
+#stage .queue [aria-current] { background: var(--deck); box-shadow: inset 3px 0 var(--signal); }
+#stage .player > p { padding: 0 8px 8px; }
+#stage .player audio { margin: auto; width: min(640px, 90%); }
+[data-private] :is(#stage .crumbs, #stage .queue) { filter: blur(7px); }
+.move select { width: auto; padding: 4px 8px; }
+@media (max-width: 760px) { #stage .split { grid-template-columns: 1fr; } #stage .queue { width: auto; max-height: 160px; } }

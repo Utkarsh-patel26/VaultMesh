@@ -1,0 +1,17 @@
+[Unit]
+Description=VaultMesh private web interface
+After=network.target
+
+[Service]
+WorkingDirectory=%h/VaultMesh
+ExecStart=%h/VaultMesh/.venv/bin/vaultmesh --data %h/.local/share/vaultmesh --port 8765 serve
+UMask=0077
+StandardOutput=null
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

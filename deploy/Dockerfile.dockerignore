@@ -1,0 +1,12 @@
+**
+!pyproject.toml
+!README.md
+!LICENSE
+!vaultmesh/
+!vaultmesh/**/*.py
+!vaultmesh/web/
+!vaultmesh/web/**
+**/__pycache__/
+**/*.session*
+**/*.db
+**/.env

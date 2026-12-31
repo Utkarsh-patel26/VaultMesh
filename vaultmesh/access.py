@@ -5,7 +5,7 @@ import hmac
 import secrets
 import time
 
-READ = {"list", "file", "versions", "health", "state"}
+READ = {"list", "file", "versions", "health", "state", "metrics", "document"}
 WRITE = {"mkdir", "move", "copy", "delete", "restore", "revert", "sync", "backup_now", "verify", "pause", "priority"}
 
 

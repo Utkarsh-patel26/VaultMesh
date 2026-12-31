@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import getpass
 import signal
 import socket
 import sys
@@ -9,6 +10,8 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
+
+import segno
 
 from . import __version__, config, tools
 
@@ -32,6 +35,7 @@ def parse(argv=None):
     sub = p.add_subparsers(dest="command")
     sub.add_parser("serve", help="run without a window and print the address")
     sub.add_parser("setup", help="download rclone")
+    sub.add_parser("login", help="sign in to Telegram from this terminal, for computers without a screen")
     c = sub.add_parser("ls", help="list a folder")
     c.add_argument("path", nargs="?", default="/")
     c = sub.add_parser("put", help="upload a file")
@@ -42,6 +46,46 @@ def parse(argv=None):
     c.add_argument("target", type=Path)
     sub.add_parser("check", help="look for files whose messages were deleted on Telegram")
     return p.parse_args(argv)
+
+
+async def login(e) -> int:
+    """QR code or phone number, without a window."""
+    async def line(text: str, hidden: bool = False) -> str:
+        return (await asyncio.to_thread(getpass.getpass if hidden else input, text)).strip()
+
+    async def attempt(work) -> bool:
+        try:
+            await work
+            return True
+        except Exception as err:  # noqa: BLE001 - a wrong code or number: say so and ask again
+            print(err, file=sys.stderr)
+            return False
+    if not (e.config["api_id"] and e.config["api_hash"]):
+        print("Sign in at https://my.telegram.org/apps, open API development tools and create an app.")
+        while not await attempt(e.set_app_key(await line("api_id: "), await line("api_hash (hidden): ", True))):
+            pass
+    phone = await line("Phone number with country code, or press Enter for a QR code: ")
+    if phone:
+        while not await attempt(e.begin_phone(phone)):
+            phone = await line("Phone number with country code: ")
+    else:
+        await e.begin_qr()
+        print("On your phone: Telegram, Settings, Devices, Link Desktop Device.")
+    shown = None
+    while e.status != "ready":
+        if e.status == "qr" and e.qr and e.qr["url"] != shown:
+            shown = e.qr["url"]
+            segno.make(shown, error="l").terminal(compact=True)
+        elif e.status == "code":
+            await attempt(e.enter_code(await line("Code from Telegram: ")))
+        elif e.status == "password":
+            await attempt(e.enter_password(await line("Telegram password (hidden): ", True)))
+        elif e.status == "signed-out":
+            print(e.lines[-1]["text"] if e.lines else "Not signed in.", file=sys.stderr)
+            return 1
+        await asyncio.sleep(0.3)
+    print(f"Signed in as {e.user['name']}. Start with: vaultmesh serve")
+    return 0
 
 
 async def one_shot(args) -> int:
@@ -56,6 +100,8 @@ async def one_shot(args) -> int:
         await e.start()
         if e._login:
             await e._login
+        if args.command == "login" and e.status != "ready":
+            return await login(e)
         if e.status != "ready":
             print("Not signed in. Start VaultMesh and sign in first.", file=sys.stderr)
             return 1
@@ -117,7 +163,7 @@ def main(argv=None) -> int:
             print("VaultMesh is already running with this data folder. Quit it first.", file=sys.stderr)
             return 1
         return 0
-    if args.command in ("ls", "put", "get", "check"):
+    if args.command in ("ls", "put", "get", "check", "login"):
         try:
             return asyncio.run(one_shot(args))
         except Exception as e:  # noqa: BLE001

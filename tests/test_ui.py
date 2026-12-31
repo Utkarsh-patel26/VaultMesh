@@ -82,7 +82,7 @@ async def test_files(page, tmp_path):
     await holds(page, "document.querySelector('.view img')?.naturalWidth === 480")
     await shot(page, "files")
     await page.click(".item >> text=notes.md")
-    await page.wait_for_selector(".view pre >> text=passport")
+    await page.wait_for_selector(".view .md li >> text=passport")
     # upload through the picker, twice: the second one is kept beside the first
     f = tmp_path / "hello world.txt"
     f.write_text("hi")
@@ -198,6 +198,7 @@ async def test_health_versions_and_hold(page):
     await page.click("text=Bring back")
     await page.wait_for_selector(".view pre >> text=first draft")
     same = random.Random(9).randbytes(300_000)
+    e.config.update(share_blocks=False)  # otherwise the second one is never stored
     for name in ("/one.bin", "/Trips/two.bin"):
         await e.receive(name, stream(same), len(same))
     await e.receive("/.env", stream(b"KEY=1"), 5)
@@ -343,3 +344,78 @@ async def test_a_click_counts_when_the_list_changes_during_it(page):
     await page.mouse.up()
     await page.wait_for_selector(".item.on >> text=notes.md")
     await page.wait_for_selector(".item >> text=zz new.txt")
+
+
+async def test_rules_keys_and_shortcuts(page):
+    e = page.engine
+    await page.keyboard.press("3")
+    await page.click("text=Add a rule")
+    await page.fill("dialog input >> nth=0", "/")
+    await page.fill("dialog input >> nth=1", r"\.exe$")
+    await page.fill("dialog input >> nth=2", "/Programs/{year}")
+    await page.click("dialog button.main")
+    await page.wait_for_selector(".chat:has-text('/Programs/{year}')")
+    await page.keyboard.press("7")
+    await page.click("text=Add a rule for a folder")
+    await page.fill("dialog input >> nth=0", "/Trips")
+    await page.click("dialog button.main")
+    await page.wait_for_selector(".chat:has-text('/Trips')")
+    await shot(page, "rules")
+    await page.keyboard.press("4")
+    await page.click("text=Make a key")
+    await page.fill("dialog input >> nth=0", "Backup script")
+    await page.click("dialog button.main")
+    await page.wait_for_selector("dialog >> text=Copy this key now")
+    key = await page.input_value("dialog input")
+    assert len(key) > 20
+    await page.click("dialog button.main")
+    await page.wait_for_selector(".chat >> text=Backup script")
+    assert key not in await page.content()
+    # a shortcut: refused when taken, then changed, then used
+    await page.click("[aria-label='Change the shortcut for Trash']")
+    await page.keyboard.press("u")
+    await page.wait_for_selector("dialog >> text=are used for")
+    await page.keyboard.press("t")
+    await until(lambda: e.config["shortcuts"].get("go-trash") == "T")
+    await page.wait_for_selector("dialog", state="hidden")
+    await page.wait_for_selector("[aria-label='Change the shortcut for Trash'] >> text=T")  # the new state arrives on its own
+    await shot(page, "settings-new")
+    await page.keyboard.press("2")
+    await page.wait_for_selector("h1 >> text=Shortcuts")
+    await page.keyboard.press("t")
+    await page.wait_for_selector("h1 >> text=Trash")
+
+
+async def test_documents_and_the_stage(page):
+    import zipfile
+    e = page.engine
+
+    async def pack(path, files):
+        f = io.BytesIO()
+        with zipfile.ZipFile(f, "w") as z:
+            for name, text in files.items():
+                z.writestr(name, text)
+        await e.receive(path, stream(f.getvalue()), len(f.getvalue()))
+    await pack("/letter.docx", {"word/document.xml": "<d><p><t>Dear neighbour</t></p></d>"})
+    await pack("/things.zip", {"inside/readme.txt": "hello", "b.bin": "x" * 5000})
+    await pack("/book.xlsx", {"xl/worksheets/sheet1.xml": '<s><row><c t="inlineStr"><is><t>Rent</t></is></c><c><v>1200</v></c></row></s>'})
+    await e.receive("/evil.md", stream(b"# Hi <img src=x onerror=alert(1)>\n[go](javascript:alert(1))"), 59)
+    await page.click(".item >> text=letter.docx")
+    await page.wait_for_selector(".view >> text=Dear neighbour")
+    await page.click(".item >> text=things.zip")
+    await page.wait_for_selector(".view .chat >> text=inside/readme.txt")
+    text = await page.evaluate("fetch(document.querySelector('.view a').href).then((r) => r.text())")
+    assert text == "hello"
+    await page.click(".item >> text=book.xlsx")
+    await page.wait_for_selector(".view td >> text=1200")
+    await page.click(".item >> text=evil.md")
+    await page.wait_for_selector(".view h2")
+    assert await page.locator(".view img, .view a").count() == 0
+    await page.click(".item >> text=Camp.png")
+    await page.keyboard.press("f")
+    await page.wait_for_selector("#stage[open] img")
+    await shot(page, "stage")
+    await page.click("#stage >> text=Next")
+    await page.wait_for_selector("#stage h2 >> text=Ridge at dawn.png")
+    await page.click("#stage >> text=Close")
+    await page.wait_for_selector("#stage", state="hidden")

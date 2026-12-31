@@ -1,110 +1,9 @@
-// The whole interface. State arrives over a WebSocket; actions go out as POST /api/do/<action>.
+// State arrives over a WebSocket; actions go out as POST /api/do/<action>. Building blocks are in kit.js, looking at files in
+// viewer.js, and rules, keys and shortcuts in rules.js.
 
-// ---------------------------------------------------------------- small helpers
-
-const $ = (s) => document.querySelector(s);
-
-/** h("button.main", {onclick}, "Save") */
-function h(tag, props, ...kids) {
-  const [name, ...classes] = tag.split(".");
-  const el = document.createElement(name);
-  if (classes.length) el.className = classes.join(" ");
-  if (props && (typeof props !== "object" || props instanceof Node || Array.isArray(props))) { kids.unshift(props); props = null; }
-  for (const [k, v] of Object.entries(props || {})) {
-    if (v === undefined || v === null || v === false) continue;
-    if (k.startsWith("--")) el.style.setProperty(k, v);
-    else if (k === "class") el.className += " " + v;
-    else if (k in el && k !== "list") el[k] = v;
-    else el.setAttribute(k, v === true ? "" : v);
-  }
-  el.append(...kids.flat(3).filter((x) => x !== null && x !== undefined && x !== false));
-  return el;
-}
-
-function size(n) {
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let i = 0;
-  while (n >= 1024 && i < 4) { n /= 1024; i++; }
-  return `${i && n < 100 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
-}
-
-function when(t) {
-  const d = new Date(t * 1000), now = new Date();
-  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  return d.toLocaleDateString([], { day: "numeric", month: "short", ...(d.getFullYear() !== now.getFullYear() && { year: "numeric" }) });
-}
-
-const count = (n, one, many = one + "s") => `${n.toLocaleString()} ${n === 1 ? one : many}`;
-const join = (dir, name) => (dir === "/" ? "" : dir) + "/" + name;
-const parent = (p) => p.slice(0, p.lastIndexOf("/")) || "/";
-const fileUrl = (p, extra = "") => `/api/file?path=${encodeURIComponent(p)}${extra}`;
-
-const KINDS = {
-  photos: "jpg jpeg png gif webp bmp heic heif tif tiff svg ico raw cr2 nef dng psd",
-  videos: "mp4 mkv avi mov wmv flv webm m4v 3gp ts mts mpg mpeg vob",
-  music: "mp3 wav flac aac ogg oga opus m4a wma aif aiff mid",
-  documents: "pdf doc docx xls xlsx ppt pptx txt rtf odt ods odp csv epub mobi md json xml html srt log",
-  programs: "exe msi msix apk aab dmg pkg deb rpm appimage bat cmd ps1 jar sh py js",
-  archives: "zip rar 7z tar gz tgz bz2 xz zst iso img cab",
-};
-const KIND = Object.fromEntries(Object.entries(KINDS).flatMap(([k, v]) => v.split(" ").map((e) => [e, k])));
-const ext = (name) => name.includes(".") ? name.split(".").pop().toLowerCase() : "";
-const paint = (r) => `var(--${r.dir ? "folder" : KIND[ext(r.name)] || "other"})`;
-const chip = (r) => h(r.dir ? "i.chip.dir" : "i.chip", { "--paint": paint(r) });
-
-function toast(text, bad = false) {
-  const el = h("div.toast", { class: bad ? "bad" : "" }, text);
-  $("#toasts").append(el);
-  setTimeout(() => el.remove(), bad ? 8000 : 3500);
-}
-
-async function call(action, args = {}) {
-  const r = await fetch(`/api/do/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args) });
-  const out = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(out.error || "That did not work.");
-  return out;
-}
-
-/** Run an action; report failure. Resolves to undefined when it failed. */
-async function act(action, args, done) {
-  try {
-    const out = await call(action, args);
-    if (done) toast(done);
-    return out;
-  } catch (e) { toast(e.message, true); }
-}
-
-/** A button that stays disabled while its work runs. */
-function button(label, work, cls = "", props = {}) {
-  return h("button" + (cls && "." + cls), { type: "button", ...props, onclick: async (e) => {
-    const b = e.currentTarget;
-    b.disabled = true;
-    try { await work(); } finally { b.disabled = false; }
-  } }, label);
-}
-
-/** Ask for text (fields) or a yes/no (no fields). Resolves to the values, or null. */
-function ask({ title, text, fields = [], ok = "OK", danger = false }) {
-  const d = $("#ask");
-  return new Promise((resolve) => {
-    const inputs = fields.map((f) => h("input", { type: "text", spellcheck: false, autocomplete: "off", ...f, label: undefined }));
-    const form = h("form.pad", { method: "dialog" }, h("h2", title), text && h("p.dim", text),
-      fields.map((f, i) => h("label.field", h("span", f.label), inputs[i])),
-      h("div.row", h("button" + (danger ? ".danger" : ".main"), { value: "ok" }, ok), h("button.plain", { value: "", type: "button", onclick: () => d.close("") }, "Cancel")));
-    d.replaceChildren(form);
-    d.returnValue = "";
-    d.onclose = () => {
-      resolve(d.returnValue === "ok" ? inputs.map((i) => i.value) : null);
-      d.replaceChildren();  // passphrases must not linger in the page
-    };
-    d.showModal();
-    if (inputs[0]) {
-      inputs[0].focus();
-      const dot = inputs[0].value.lastIndexOf(".");
-      inputs[0].setSelectionRange?.(0, dot > 0 ? dot : inputs[0].value.length);
-    }
-  });
-}
+import { $, KIND, act, ask, button, call, check, chip, count, ext, fileUrl, h, join, newPassphrase, paint, parent, pickFolder, select, set, size, toast, when } from "./kit.js";
+import { stage, viewOf } from "./viewer.js";
+import { bindings, combo, help, keepTile, programsTile, rebuildTile, shortcutsTile, sortTile, storageTile } from "./rules.js";
 
 // ---------------------------------------------------------------- state
 
@@ -149,9 +48,9 @@ function draw() {
   const tiles = {
     login: () => [loginTile()], locked: () => [lockedTile()],
     files: () => [filesTile(), previewTile(), movesTile()], trash: () => [trashTile()],
-    sources: () => [folderTile(), importTile()],
-    settings: () => [driveTile(), copyTile(), vaultTile(), themeTile(), accountTile()], log: () => [logTile()], health: () => [integrityTile(), duplicatesTile(), biggestTile()],
-    safety: () => [backupTile(), listsTile(), saveTile(), lockTile(), devicesTile()],
+    sources: () => [folderTile(), importTile(), sortTile(S, region)],
+    settings: () => [driveTile(), copyTile(), storageTile(S, region), vaultTile(), themeTile(), shortcutsTile(S, region), programsTile(S, region), accountTile()], log: () => [logTile()], health: () => [integrityTile(), duplicatesTile(), biggestTile()],
+    safety: () => [backupTile(), keepTile(S, region), listsTile(), rebuildTile(S, region), saveTile(), lockTile(), devicesTile()],
   }[mode]();
   if (layout !== mode) {
     layout = mode;
@@ -237,7 +136,7 @@ function driveClick() {
 let phoneMode = false, editKey = false;
 
 function loginTile() {
-  return region("login", [S.status, S.qr, S.has_key, S.offline, phoneMode, editKey], () => {
+  return region("login", [S.status, S.qr, S.has_key, S.offline, S.providers, phoneMode, editKey], () => {
     const page = (title, ...kids) => h("section.tile", h("div.pad", h("div.brand", h("img", { src: "/web/icon.png", alt: "" }), h("h1", title)), ...kids));
     const form = (fields, label, work) => {
       const inputs = fields.map((f, i) => h("input", { autocomplete: "off", spellcheck: false, autofocus: !i, ...f, label: undefined }));
@@ -282,8 +181,26 @@ function loginTile() {
       S.qr ? h("div.qr", h("img", { src: `/api/qr.svg?at=${S.qr.expires}`, alt: "Sign-in QR code" }))
         : h("div.row", button("Show QR code", () => act("qr"), "main")),
       S.qr && h("ol.steps", h("li", "Open Telegram on your phone."), h("li", "Go to Settings, Devices, Link Desktop Device."), h("li", "Point the camera at this code.")),
+      S.providers.length > 0 && h("div.row", button("Store files somewhere else", otherStorage, "plain")),
       h("div.row", button("Use a phone number", async () => { phoneMode = true; await act("cancel-login"); draw(); }, "plain"), change));
   });
+}
+
+async function otherStorage() {
+  const names = S.providers, pick = h("select", names.map((n) => h("option", { value: n.name }, n.label)));
+  const where = h("input", { spellcheck: false, autocomplete: "off" }), hint = h("span"), d = $("#ask");
+  const say = () => { hint.textContent = { folder: "Full path of the folder", rclone: "Remote and folder, like mybucket:vaultmesh" }[pick.value] || "Options as JSON, or nothing"; };
+  pick.onchange = say;
+  say();
+  d.onclose = null;
+  d.replaceChildren(h("form.pad", { onsubmit: async (e) => {
+    e.preventDefault();
+    let options = { folder: { path: where.value }, rclone: { remote: where.value } }[pick.value];
+    try { options ??= JSON.parse(where.value || "{}"); } catch { return toast("Those options are not valid JSON.", true); }
+    if (await act("use-provider", { name: pick.value, options })) d.close();
+  } }, h("h2", "Store files somewhere else"), h("p.dim", "Instead of Telegram, use a folder, a network disk, or a cloud set up in rclone. Folder channels, imports and other computers need Telegram."),
+    h("label.field", h("span", "Storage"), pick), h("label.field", hint, where), h("div.row", h("button.main", "Use it"), h("button.plain", { type: "button", onclick: () => d.close() }, "Cancel"))));
+  d.showModal();
 }
 
 function lockedTile() {
@@ -555,8 +472,6 @@ function filesTile() {
   });
 }
 
-const TEXT = new Set("txt md log json csv ini py js ts css xml yml yaml toml sh bat ps1 c h cpp java go rs sql srt html".split(" "));
-
 function previewTile() {
   const r = F.preview;
   return region("preview", [r && [r.id, r.path, r.size, r.mtime, r.offline], !r && [S.stats, S.user?.name]], () => {
@@ -565,26 +480,15 @@ function previewTile() {
         h("p", `${count(S.stats.files, "file")} in ${count(S.stats.folders, "folder")}, ${size(S.stats.bytes)} in total.`),
         h("p.dim", "Select a file to look at it here. Press ? for every shortcut.")));
     }
-    let view = null;
-    if (!r.dir) {
-      const kind = KIND[ext(r.name)], url = fileUrl(r.path);
-      if (kind === "photos" && ext(r.name) !== "svg") view = h("img", { src: url, alt: r.name });
-      else if (kind === "videos") view = player(r, url);
-      else if (kind === "music") view = h("audio", { src: url, controls: true, preload: "metadata" });
-      else if (ext(r.name) === "pdf") view = h("iframe", { src: url, title: r.name });
-      else if (TEXT.has(ext(r.name)) && r.size) {
-        view = h("pre", "");
-        fetch(url, { headers: { Range: "bytes=0-65535" } }).then((x) => x.ok ? x.text() : Promise.reject()).then((t) => { view.textContent = t; }, () => { view.textContent = "This file could not be read."; });
-      } else view = h("p.dim", "No preview for this kind of file.");
-      if (view.src && view.tagName !== "DIV") view.onerror = () => view.replaceWith(h("p.dim", "This file cannot be shown here."));
-    }
+    const view = r.dir ? null : viewOf(r, S);
     return h("section.tile", { "aria-label": "Preview" },
       h("div.top", h("h2.crumbs", r.name)), view && h("div.view", view),
       h("div.facts", h("span.dim", r.dir ? "Folder" : `${size(r.size)}${r.parts > 1 ? ` in ${r.parts} parts` : ""}`),
         h("span.dim", `Changed ${new Date(r.mtime * 1000).toLocaleString()}`),
         r.sealed && h("span.dim", "Sealed. Telegram only sees scrambled bytes."),
         r.borrowed && h("span.dim", "Points at a message in one of your chats. Deleting it here leaves the message alone."),
-        h("div.row", button(r.dir ? "Open" : "Download", () => activate(r)), button("Verify", () => verify([r.path])),
+        h("div.row", !r.dir && button("Full view", () => fullView(r), "main"), button(r.dir ? "Open" : "Download", () => activate(r)),
+          r.dir ? button("As it was on a day", () => asOf(r)) : S.drive.mounted && button("Open with another program", () => act("open-file", { path: r.path })), button("Verify", () => verify([r.path])),
           button(r.offline ? "Do not keep offline" : "Keep offline", async () => {
             if (!await act("offline", { paths: [r.path], on: !r.offline }, r.offline ? "It opens from Telegram again" : "Downloading it so it opens without internet")) return;
             await load();
@@ -594,25 +498,6 @@ function previewTile() {
         r.offline && h("span.dim", r.offline === "here" ? `Kept on this computer, using ${size(r.size)} of its disk. Opens without internet.` : "Being kept on this computer. It opens without internet once it is complete."),
         !r.dir && versionList(r)));
   });
-}
-
-/** A film with its subtitles, its speed, and the place where it was left, on any computer. */
-function player(r, url) {
-  const v = h("video", { src: url, controls: true, preload: "metadata" });
-  const speeds = h("select", { "aria-label": "Speed", onchange: (e) => { v.playbackRate = +e.target.value; } }, [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((x) => h("option", { value: x, selected: x === 1 }, `${x}x`)));
-  const extra = h("div.row", h("label.field", h("span", "Speed"), speeds),
-    document.pictureInPictureEnabled && button("Small window", () => v.requestPictureInPicture().catch((e) => toast(e.message, true))));
-  const box = h("div.player", v, extra);
-  const note = () => { if (v.duration > 300 && v.currentTime > 5) call("watched", { path: r.path, at: v.currentTime > v.duration * 0.95 ? 0 : v.currentTime, share: true }).catch(() => {}); };
-  v.onpause = note;
-  const gone = new MutationObserver(() => { if (!box.isConnected) { gone.disconnect(); if (!v.paused) note(); v.pause(); } });
-  gone.observe($("#deck"), { childList: true, subtree: true });
-  fetch(`/api/watch?path=${encodeURIComponent(r.path)}`).then((x) => x.json()).then(({ at, subtitles }) => {
-    subtitles.forEach((s, i) => v.append(h("track", { kind: "subtitles", label: s.label, src: `/api/subtitle?path=${encodeURIComponent(s.path)}`, default: !i })));
-    if (at > 0) extra.append(button(`Continue at ${new Date(at * 1000).toISOString().slice(at < 3600 ? 14 : 11, 19)}`, () => { v.currentTime = at; return v.play(); }, "main"));
-  }).catch(() => {});
-  v.onerror = () => { v.replaceWith(h("p.dim", "This film cannot be shown here. Open it from the drive with another player.")); extra.remove(); };
-  return box;
 }
 
 function versionList(r) {
@@ -627,6 +512,14 @@ function versionList(r) {
       }, "plain"))));
   }).catch(() => {});
   return el;
+}
+
+async function asOf(r) {
+  const d = new Date(Date.now() - 864e5), local = new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+  const got = await ask({ title: `${r.name} as it was`, text: "A copy of the folder as it was at that time appears next to it. It takes no space. Contents that are no longer kept cannot be included.",
+    ok: "Make the copy", fields: [{ label: "Day and time", type: "datetime-local", value: local }] });
+  const o = got?.[0] && await act("folder-as-of", { path: r.path, when: new Date(got[0]) / 1000 });
+  if (o) { toast(`${count(o.files, "file")} in ${o.path}`); await reveal(o.path); }
 }
 
 async function verify(paths) {
@@ -652,9 +545,9 @@ function movesTile() {
       const note = failed ? t.error : t.state === "queued" ? "Waiting to upload. Keep the original until it is gone from this list."
         : `${size(t.done)}${t.total ? ` of ${size(t.total)}` : ""}, ${t.paused || (S.paused && t.kind === "up") ? "paused" : `${size(speed.get(t.id))}/s`}`;
       const several = T.filter((x) => x.kind === "up" && x.state === "active").length > 1;
-      return h("div.move", h("b", { title: S.settings.privacy ? "" : t.path }, ({ up: "Up  ", down: "Down  ", save: "Saving  " })[t.kind] + (t.path.split("/").pop() || S.settings.label)),
+      return h("div.move", h("b", { title: S.settings.privacy ? "" : t.path }, ({ up: "Up  ", down: "Down  ", save: "Saving  ", subs: "Subtitles  ", reseal: "Sealing again  " })[t.kind] + (t.path.split("/").pop() || S.settings.label)),
         t.kind !== "down" && t.state !== "queued" ? h("span.row", !failed && button(t.paused ? "Resume" : "Pause", () => act("pause", { id: t.id, on: !t.paused }), "plain"),
-          !failed && several && t.kind === "up" && button(t.first ? "Going first" : "First", () => act("prefer", { id: t.id, on: !t.first }), "plain"),
+          !failed && several && t.kind === "up" && select([[1, "First"], [0, "Normal"], [-1, "Last"]], t.level, (v) => act("priority", { id: t.id, level: +v })),
           button(failed ? "Dismiss" : "Cancel", () => act("cancel", { id: t.id }), "plain")) : h("span"),
         !failed && h("div.track", h("i", { "--at": part + "%" })), h("small", { class: failed ? "bad" : "" }, note));
     })))));
@@ -697,10 +590,6 @@ async function loadChats() {
   draw();
 }
 
-function check(label, note, on, change) {
-  return h("label.check", h("input", { type: "checkbox", checked: on, onchange: (e) => change(e.target.checked) }), h("span", label, note && h("small", note)));
-}
-const set = (values, done) => act("settings", values, done);
 
 function folderTile() {
   const free = (chats || []).filter((c) => c.kind === "channel" && c.mine && c.private && !c.folder);
@@ -739,10 +628,6 @@ function importTile() {
         s.import_mode === "daily" ? h("label.field", h("span", "Time"), h("input", { type: "time", value: s.import_time, onchange: (e) => e.target.value && set({ import_time: e.target.value }) }))
           : h("label.field", h("span", "Every"), select([[5, "5 minutes"], [15, "15 minutes"], [30, "30 minutes"], [60, "1 hour"], [360, "6 hours"], [1440, "24 hours"]], s.import_minutes, (v) => set({ import_minutes: +v }))))));
   });
-}
-
-function select(options, value, change) {
-  return h("select", { onchange: (e) => change(e.target.value) }, options.map(([v, l]) => h("option", { value: v, selected: String(v) === String(value) }, l)));
 }
 
 // ---------------------------------------------------------------- settings
@@ -810,7 +695,11 @@ function vaultTile() {
         if (!got) return;
         if (got[1] !== got[2]) return toast("The two new passphrases are different.", true);
         await act("vault-change", { old: got[0], new: got[1] }, "Passphrase changed");
-      }))])));
+      }), button("Replace the key", async () => {
+        const got = await ask({ title: "Replace the vault key", text: "Every sealed file is downloaded and sealed again with a new key, in the background. Files open normally meanwhile. Other computers ask for the passphrase once, and the recovery key must be made again.",
+          ok: "Replace the key", fields: [{ label: "Vault passphrase", type: "password" }] });
+        if (got) await act("vault-rotate", { passphrase: got[0] }, "The vault has a new key");
+      })), v.left > 0 && h("p.dim", `${count(v.left, "file")} still use an earlier key.${v.resealing ? ` Working on ${v.resealing.name}.` : ""}`)])));
 }
 
 const THEMES = { harbor: "Harbor", fog: "Fog", rust: "Rust", kelp: "Kelp", aurora: "Aurora" };
@@ -892,7 +781,6 @@ async function loadSafety() {
   devices = (await call("devices").catch(() => ({ rows: [] }))).rows;
   draw();
 }
-const pickFolder = async (title) => (await act("pick-folder"))?.path || (await ask({ title, fields: [{ label: "Full path" }], ok: "Use this folder" }))?.[0];
 
 function backupTile() {
   const b = S.backups, s = S.settings;
@@ -900,14 +788,14 @@ function backupTile() {
     const have = new Set(b.rows.map((x) => x.from.toLowerCase()));
     const add = async (folder) => { const o = folder && await act("backup-add", { folder }); if (o) toast(`Copies go to ${o.to}`); };
     return h("section.tile", h("div.pad", h("h1", "Back up folders"),
-      h("p.dim", "New and changed files in these folders are copied to Telegram by themselves. Deleting a file on this computer never deletes its copy, and changed files keep their earlier versions."),
+      h("p.dim", "New and changed files in these folders are copied to Telegram within a minute or so. Deleting a file on this computer never deletes its copy, and changed files keep their earlier versions for a year."),
       b.rows.length > 0 && h("div.chats", b.rows.map((x) => h("div.chat", h("span.name", { title: S.settings.privacy ? "" : x.from }, x.from,
         h("small", { class: x.problem ? "bad" : "" }, x.problem || (x.at ? `${count(x.files, "file")}, last checked ${when(x.at)}` : "Waiting for the first run"))),
-        button("Show", () => reveal(x.to), "plain"), button("Stop", () => act("backup-drop", { id: x.id }, "Stopped. The copies stay."), "plain")))),
+        button("Show", () => reveal(x.to), "plain"), button("As it was on a day", () => asOf({ path: x.to, name: x.to.split("/").pop() }), "plain"), button("Stop", () => act("backup-drop", { id: x.id }, "Stopped. The copies stay."), "plain")))),
       h("div.row", (safety?.usual || []).filter((f) => !have.has(f.path.toLowerCase())).map((f) => button(f.name, () => add(f.path))),
         button("Choose a folder", async () => add(await pickFolder("Folder to back up")), b.rows.length ? "" : "main")),
       b.rows.length > 0 && h("div.row", button("Back up now", () => act("backup-now", {}, "Backup started"), "main", { disabled: !!b.running }),
-        h("label.field", h("span", "Look for changes"), select([[1, "Every minute"], [15, "Every 15 minutes"], [60, "Every hour"], [360, "Every 6 hours"], [1440, "Once a day"]], s.backup_minutes, (v) => set({ backup_minutes: +v })))),
+        h("label.field", h("span", "Look at everything"), select([[1, "Every minute"], [15, "Every 15 minutes"], [60, "Every hour"], [360, "Every 6 hours"], [1440, "Once a day"]], s.backup_minutes, (v) => set({ backup_minutes: +v })))),
       h("p.dim", "Folders like node_modules and temporary files are left out. A file named .driveignore can leave out more, with the same rules as .gitignore.")));
   });
 }
@@ -915,7 +803,7 @@ function backupTile() {
 function listsTile() {
   const rows = safety?.lists;
   return region("lists", [rows, S.settings.list_backups], () => h("section.tile", h("div.pad", h("h1", "Go back in time"),
-    h("p.dim", "A copy of the file list is kept on this computer every day. Going back returns every file and folder to where it was. Files emptied from the trash since then cannot come back."),
+    h("p.dim", "A copy of the file list is kept on this computer every day. Going back returns every file and folder to where it was. Files that left Telegram since then cannot come back."),
     !rows ? h("p.dim", "Looking.") : !rows.length ? h("p.dim", "No copy yet. The first one is made a few minutes after starting.")
       : h("div.chats", rows.map((x) => h("div.chat", h("span.name", new Date(x.at * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })), button("Go back to this", async () => {
         if (!await ask({ title: "Go back to this list?", text: "Anything added since goes to the trash. The list as it is now is saved first, so you can return to it.", ok: "Go back" })) return;
@@ -981,7 +869,7 @@ function commands() {
     S.vault.exists && ["Lock the vault", () => act("vault-lock", {}, "Vault locked")],
     ["Save a report for troubleshooting", saveReport],
     ...Object.entries(THEMES).map(([id, name]) => [`Use ${name} colours`, () => set({ theme: id })]),
-    [S.settings.privacy ? "Show names again" : "Hide names (privacy mode)", togglePrivacy, "P"], ["Keyboard shortcuts", help, "?"], ["Quit VaultMesh", () => act("quit")],
+    [S.settings.privacy ? "Show names again" : "Hide names (privacy mode)", togglePrivacy, "P"], ["Keyboard shortcuts", () => help(BINDINGS()), "?"], ["Quit VaultMesh", () => act("quit")],
   ].filter(Boolean);
 }
 
@@ -1028,36 +916,34 @@ function openPalette() {
   update();
 }
 
-function help() {
-  const keys = [["1 to 7", "Switch workspace"], ["P", "Hide or show names"], ["Ctrl K or /", "Search and commands"], ["Up, Down or K, J", "Move"], ["Enter", "Open or download"], ["Backspace", "Up one folder"],
-    ["U", "Upload"], ["N", "New folder"], ["F2", "Rename"], ["Delete", "Move to trash"], ["Ctrl X, C, V", "Cut, copy, paste"], ["Ctrl A", "Select everything"], ["Esc", "Clear"]];
-  const d = $("#ask");
-  d.replaceChildren(h("div.pad", h("h2", "Keyboard shortcuts"), keys.map(([k, t]) => h("div.row.spread", h("span", t), h("kbd", k))), h("div.row", button("Close", () => d.close(), "main"))));
-  d.onclose = null;
-  d.showModal();
-}
+const BINDINGS = () => bindings(S.settings.shortcuts);
+const RUN = {
+  ...Object.fromEntries(SPACES.map(([id]) => [`go-${id}`, () => go(id)])),
+  palette: openPalette, palette2: openPalette, help: () => help(BINDINGS()), privacy: togglePrivacy, upload: () => $("#pick").click(), folder: newFolder, rename: () => rename(),
+  remove: () => remove(), full: () => F.preview && fullView(F.preview), sync: () => act("sync", {}, "Synced"), pause: () => act("pause", { on: !S.paused }),
+  lock: () => S.vault.exists && act("vault-lock", {}, "Vault locked"), drive: driveClick,
+};
+const IN_FILES = new Set(["upload", "folder", "rename", "remove", "full"]);
+const fullView = (r) => stage(r, F.rows, S);
 
 document.addEventListener("keydown", (e) => {
   if (!S || document.querySelector("dialog[open]")) return;
-  const ctrl = e.ctrlKey || e.metaKey, k = e.key;
-  if (ctrl && k.toLowerCase() === "k") { e.preventDefault(); return openPalette(); }
-  if (/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName) || S.status !== "ready" || S.vault.locked || e.altKey) return;
-  const onButton = document.activeElement?.tagName === "BUTTON";
+  const ctrl = e.ctrlKey || e.metaKey, k = e.key, keys = combo(e), what = Object.entries(BINDINGS()).find(([, x]) => x === keys)?.[0];
   const hit = (fn) => { e.preventDefault(); fn(); };
-  if (!ctrl && k >= "1" && k <= String(SPACES.length)) return hit(() => go(SPACES[k - 1][0]));
-  if (k === "/") return hit(openPalette);
-  if (k === "?") return hit(help);
-  if (!ctrl && k.toLowerCase() === "p") return hit(togglePrivacy);
-  if (space !== "files") return;
+  if (what === "palette") return hit(openPalette);  // also while typing
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName) || S.status !== "ready" || S.vault.locked) return;
+  if (what && (space === "files" || !IN_FILES.has(what))) return hit(RUN[what]);
+  if (space !== "files" || e.altKey) return;
   if (ctrl) {
     const fn = { a: () => { F.sel = new Set(F.rows.map((r) => r.path)); F.preview = null; draw(); }, x: () => clip("move"), c: () => clip("copy"), v: paste }[k.toLowerCase()];
     if (fn && !(k.toLowerCase() === "c" && getSelection().toString())) hit(fn);
     return;
   }
+  const onButton = document.activeElement?.tagName === "BUTTON";
   const step = (n) => choose(F.sel.size ? Math.max(0, Math.min(F.rows.length - 1, F.at + n)) : F.at, {});
   const fn = { ArrowDown: () => step(1), j: () => step(1), ArrowUp: () => step(-1), k: () => step(-1), Home: () => choose(0), End: () => choose(F.rows.length - 1),
     Enter: !onButton && (() => F.rows[F.at] && F.sel.size && activate(F.rows[F.at])), Backspace: () => (F.query || F.path !== "/") && open(F.query ? F.path : parent(F.path)),
-    u: () => $("#pick").click(), n: newFolder, F2: () => rename(), Delete: () => remove(), Escape: () => { F.sel.clear(); F.preview = null; F.clip = null; draw(); } }[k];
+    Escape: () => { F.sel.clear(); F.preview = null; F.clip = null; draw(); } }[k];
   if (fn) hit(fn);
 });
 
