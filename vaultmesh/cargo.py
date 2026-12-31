@@ -5,6 +5,7 @@ import errno
 import hashlib
 import json
 import os
+import time
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -262,6 +263,48 @@ class Cargo:
                 self.index.drop(lost)
                 raise OSError("Something this file shares with another was deleted meanwhile. Upload it again.")
         return chunks.join(pieces)
+
+    async def pack(self, files: list[tuple[str, bytes, float]], chat: str, seal: bool | bytes) -> list[dict]:
+        """Put many small files, (path, contents, mtime), in one message. They are not files of the drive yet: storing them
+        the ordinary way afterwards finds their contents here and sends nothing. Returns the parts, all in that message."""
+        master = seal if isinstance(seal, bytes) else self.master() if seal else None
+        if seal and master is None:
+            raise Locked("Unlock the vault before uploading.")
+        key = key_id(master) if master else ""
+        msg, sealer = {"u": uuid.uuid4().hex[:12], "c": chat, "m": 0, "o": 1, "w": 0}, Sealer(master) if master else None
+        if sealer:
+            msg |= {"s": b64(sealer.salt), "k": key}
+        out, about, parts = [], [], []
+        for path, data, mtime in files:
+            kept = await asyncio.to_thread(chunks.shrink, data) if master else data
+            mine = chunks.join([(msg, msg["w"], chunks.digest(data), len(data), len(kept))])
+            msg["w"] += len(kept)
+            out.append(kept)
+            about.append((path, mtime, mine))
+            parts += mine
+        tail = chunks.recipe({"files": [{"path": p, "mtime": t, "size": m[0]["n"], "parts": m} for p, t, m in about]})
+        msg["w"] += len(tail)
+        body = b"".join([*out, tail])
+
+        async def plain() -> AsyncIterator[bytes]:
+            for i in range(0, len(body), BLOCK):
+                await self.up.wait(min(BLOCK, len(body) - i))
+                yield body[i:i + BLOCK]
+
+        async def frames() -> AsyncIterator[bytes]:
+            async for c in plain():
+                for f in sealer.feed(c):
+                    yield f
+            for f in sealer.finish():
+                yield f
+
+        def note() -> str:
+            if master:
+                return f"s:{sealing.seal_note(master, json.dumps({'s': msg['s'], 'w': f'{msg["w"]:012}', 'r': 1, 'u': msg['u']}).encode())} {MARK}"
+            return f"{len(files)} small files\npart 1/1 list, {msg['w']} bytes, {time.time():.0f} {MARK}"
+        name = os.urandom(8).hex() + ".bin" if master else f"{len(files)} small files.bin"
+        sent = await self.carrier.put(chat, name, note, None, frames() if master else plain(), lambda n: None)
+        return [p | {"m": sent, "w": msg["w"]} for p in parts]
 
     # ------------------------------------------------------------ in
 

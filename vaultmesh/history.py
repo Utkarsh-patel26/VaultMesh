@@ -15,7 +15,7 @@ from collections import defaultdict
 from contextlib import suppress
 from pathlib import Path
 
-from . import retention
+from . import holes, retention
 from .carrier import Gone
 from .manifest import Node, content, ref, safe_name
 
@@ -158,15 +158,18 @@ class History:
             tmp = f.with_name(f"{f.name}.{hashlib.sha256(repr(content(n)).encode()).hexdigest()[:8]}.partial")  # says whose start it is
             try:
                 await asyncio.to_thread(f.parent.mkdir, parents=True, exist_ok=True)
-                with open(tmp, "ab") as out:
-                    at = min(out.tell(), n.size)
+                with open(tmp, "r+b" if tmp.exists() else "xb") as out:
+                    at = min(out.seek(0, os.SEEK_END), n.size)
                     out.truncate(at)
+                    out.seek(at)
+                    writer = holes.Writer(out)
                     transfer.done += at
                     async for chunk in self.e.cargo.fetch(n.parts, at, n.size):
                         await self.e.gate(transfer)
-                        await asyncio.to_thread(out.write, chunk)
+                        await asyncio.to_thread(writer.write, chunk)
                         transfer.done += len(chunk)
                         self.e.emit()
+                    writer.close()
                 os.utime(tmp, (n.mtime, n.mtime))
                 tmp.replace(f)
                 saved += 1

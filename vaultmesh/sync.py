@@ -13,7 +13,7 @@ import time
 import uuid
 from pathlib import Path, PurePosixPath
 
-from . import chunks, syncplan
+from . import chunks, holes, syncplan
 from .backup import IGNORED, ONLINE_ONLY, Rules
 from .cargo import EVEN_FROM, EVEN_KINDS, PART
 from .manifest import content, fold
@@ -250,6 +250,13 @@ class Syncs:
         self.m.set_local(f"sync:{pair['id']}", agreed)
         steps = syncplan.plan(trees["agreed"], trees["here"], trees["there"], pair["folders"], sure)
         total, done = sum(s["op"] != "conflict" for s in steps), 0
+        home = pair["to"]
+        small = [(f"{home}/{s['path']}", str(top / s["path"]), here[s["path"]][0], here[s["path"]][1] / 1e9) for s in steps
+                 if s["op"] == "copy" and s["to"] == "there" and s["path"] in here]
+        async with self.e.together(small):
+            return await self._carry_out(pair, top, steps, here, nodes, agreed, trees, look, total, done, problem)
+
+    async def _carry_out(self, pair, top, steps, here, nodes, agreed, trees, look, total, done, problem) -> tuple[int, str]:
         for i, s in enumerate(steps):
             self.running = {"id": pair["id"], "done": done, "total": total}
             self.e.emit()
@@ -377,9 +384,11 @@ class Syncs:
         tmp, h = full.with_name(f"{full.name}.{uuid.uuid4().hex[:6]}{TEMP}"), hashlib.sha256()
         try:
             with open(tmp, "xb") as f:
+                writer = holes.Writer(f)
                 async for c in self.e.read(node, 0, node.size):
                     h.update(c)
-                    await asyncio.to_thread(f.write, c)
+                    await asyncio.to_thread(writer.write, c)
+                writer.close()
                 f.flush()
                 os.fsync(f.fileno())
             if tmp.stat().st_size != node.size:

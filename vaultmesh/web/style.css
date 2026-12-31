@@ -206,6 +206,7 @@ dialog::backdrop { background: #0007; }
 /* documents, and the stage that shows one file over everything */
 .view .doc { place-self: stretch; overflow: auto; padding: 14px 16px; min-width: 0; }
 .view .doc pre { padding: 0; }
+.view form.doc { display: grid; gap: 12px; align-content: start; }
 .md { max-width: 74ch; margin: 0 auto; display: grid; gap: 10px; overflow-wrap: anywhere; }
 .md ul, .md ol { margin: 0; padding-left: 24px; }
 .md pre, .md code { font: 13px/1.5 "Cascadia Mono", Consolas, monospace; background: var(--deck); border-radius: 3px; padding: 1px 5px; }

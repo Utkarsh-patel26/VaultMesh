@@ -261,3 +261,66 @@ async def test_a_date_set_during_a_long_upload_is_kept(files, monkeypatch):
     await asyncio.to_thread(files.utimens, "/big.bin", (int(1.6e18), int(1.6e18)))
     await asyncio.to_thread(files.release, "/big.bin", fh)
     assert files.e.manifest.find("/big.bin").mtime == 1.6e9
+
+
+async def test_a_copy_is_sent_while_it_arrives_and_can_still_be_edited(files, monkeypatch):
+    monkeypatch.setattr(mount, "AHEAD", MB)
+    data = random.Random(4).randbytes(6 * MB + 5)
+    seen, real = [], files.e.cargo.stow
+
+    async def stow(source, *a, **k):
+        async def count():
+            async for c in source:
+                seen.append(len(c))
+                yield c
+        return await real(count(), *a, **k)
+    monkeypatch.setattr(files.e.cargo, "stow", stow)
+
+    def work():
+        fh = files.create("/a.bin", 0o777)
+        files.truncate("/a.bin", len(data), fh)
+        for at in range(0, 5 * MB, MB):
+            files.write("/a.bin", data[at:at + MB], at, fh)
+        assert sum(seen) >= 3 * MB  # most of it left before the end
+        files.write("/a.bin", data[5 * MB:], 5 * MB, fh)
+        assert files.call(files.m.find, "/a.bin").size == len(data)
+        files.write("/a.bin", b"edited", 10, fh)  # the same program goes on
+        files.release("/a.bin", fh)
+    await asyncio.to_thread(work)
+    files.e.cache.clear()
+    assert await read(files.e, "/a.bin") == data[:10] + b"edited" + data[16:]
+    assert not files.e.transfers and not files.drafts
+
+
+@pytest.mark.parametrize("seed", range(6))
+async def test_any_order_of_writes_gives_the_same_file(files, monkeypatch, seed):
+    """Programs that announce a size, jump about, go back and cut. Compared with an ordinary buffer."""
+    monkeypatch.setattr(mount, "AHEAD", 200_000)
+    r, model = random.Random(seed), bytearray()
+
+    def work():
+        fh = files.create("/x", 0o777)
+        size = r.randrange(300_000, 2_000_000)
+        files.truncate("/x", size, fh)
+        model.extend(bytes(size))
+        at = 0
+        while at < size:
+            if r.random() < 0.08:
+                spot, d = r.randrange(size), r.randbytes(r.randrange(1, 50_000))
+                d = d[:size - spot]
+                files.write("/x", d, spot, fh)
+                model[spot:spot + len(d)] = d
+            elif r.random() < 0.02:
+                size = r.randrange(at, size) + 1
+                files.truncate("/x", size, fh)
+                del model[size:]
+            d = r.randbytes(r.randrange(1, 200_000))[:size - at]
+            if d:
+                files.write("/x", d, at, fh)
+                model[at:at + len(d)] = d
+            at += max(len(d), 1)
+        files.release("/x", fh)
+    await asyncio.to_thread(work)
+    files.e.cache.clear()
+    assert await read(files.e, "/x") == model
+    assert not files.e.transfers and not files.drafts

@@ -63,11 +63,12 @@ async def files(cargo: Cargo, chat: str, masters: list[bytes], known: set, repor
         if d["list"]:
             if (r := await recipe(cargo, d["part"])) is None:
                 continue
-            own = [p | ({"c": chat, "m": f.id} if not p["m"] else {}) for p in r["parts"]]
-            for p in own:
-                if p["m"] == f.id:
-                    p["w"] = d["part"]["w"]
-            yield r["path"], r["size"], own, r["mtime"]
+            for one in r.get("files") or [r]:  # one recipe for many small files, or for one
+                own = [p | ({"c": chat, "m": f.id} if not p["m"] else {}) for p in one["parts"]]
+                for p in own:
+                    if p["m"] == f.id:
+                        p["w"] = d["part"]["w"]
+                yield one["path"], one["size"], own, one["mtime"]
         elif d["path"] and d["n"] == 1:
             yield d["path"], f.size, [d["part"]], d["mtime"]
         elif d["path"] and d["n"]:

@@ -294,7 +294,8 @@ class Backups:
                     failed += 1
                 if self.running:
                     self.running["done"] += 1
-        await asyncio.gather(*(one(*t) for t in todo))
+        async with self.e.together([(f"{b['to']}/{rel}", full, size, mtime) for rel, full, size, mtime in todo]):
+            await asyncio.gather(*(one(*t) for t in todo))
         copied = self.running["done"] - failed if self.running else 0
         problem = stop or (f"{failed + unread} file(s) could not be copied. They are tried again next time." if failed + unread else "")
         if copied or problem:

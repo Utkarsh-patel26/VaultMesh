@@ -668,6 +668,15 @@ class Server:
     async def act_party_follow(self, at, playing, action=""):
         return await self.e.lan.follow(float(at), bool(playing), str(action))
 
+    async def act_drive_add(self, path, label="", letter=""):
+        await self.e.drive.show(self.e.drive.add(path, label, letter))
+
+    async def act_drive_show(self, id, on=True):
+        await (self.e.drive.show(id) if on else self.e.drive.hide(id))
+
+    async def act_drive_drop(self, id):
+        await self.e.drive.drop(id)
+
     async def act_sync_add(self, folder, to, folders=None):
         self.e._check_writable()
         return self.e.syncs.add(folder, to, folders)

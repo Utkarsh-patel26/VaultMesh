@@ -651,6 +651,13 @@ function driveTile() {
       h("div.row", d.windows && h("label.field", h("span", "Letter"), select(d.letters.map((x) => [x, x + ":"]), s.letter, (v) => set({ letter: v }))),
         h("label.field", h("span", "Name"), label),
         !d.windows && h("label.field", h("span", "Folder"), h("input", { value: d.folder, onchange: (e) => set({ mount_dir: e.target.value.trim() || null }) }))),
+      d.winfsp && s.write_mode === "direct" && [h("h2", "Drives for single folders"),
+        d.extra.length > 0 && h("div.chats", d.extra.map((x) => h("div.chat", h("span.name", x.label, h("small", x.path ? `${x.path}${x.mounted ? `, at ${x.mounted}` : ""}` : "Its folder was deleted")),
+          x.path && button(x.mounted ? "Unmount" : "Mount", () => act("drive-show", { id: x.id, on: !x.mounted }), "plain"), button("Remove", () => act("drive-drop", { id: x.id }, "The drive is gone. Its files stay."), "plain")))),
+        h("div.row", button("Add one", async () => {
+          const got = await ask({ title: "A drive for one folder", text: "The folder appears as a drive of its own, next to the main one.", ok: "Add it", fields: [{ label: "Folder on the drive", value: F.path === "/" ? "/" : F.path }, { label: "Name", value: F.path.split("/").pop() }, ...(d.windows ? [{ label: "Letter", maxLength: 1, value: d.letters.findLast((x) => x !== s.letter) || "" }] : [])] });
+          if (got) await act("drive-add", { path: got[0], label: got[1], letter: got[2] || "" }, "The drive is there");
+        }, "plain"))],
       check("Mount when VaultMesh starts", null, s.auto_mount, (on) => set({ auto_mount: on })),
       !navigator.platform.startsWith("Mac") && check(`Add "Send to VaultMesh" to the right-click menu`, `For files in ${files()}. They go to the top folder of the drive.`, s.send_menu, (on) => set({ send_menu: on })),
       check(d.windows ? "Start with Windows" : "Start when I sign in", d.windows ? "Opens quietly in the tray." : "Opens quietly in the background.", auto, async (on) => { const r = await act("autostart", { on }); if (r) auto = r.on; draw(); })));

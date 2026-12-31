@@ -26,6 +26,7 @@ from .manifest import ROOT, Exists, ManifestError, NoParent, NotFound, WrongKind
 
 CAPACITY = 1 << 50       # what Explorer shows as the size of the drive
 IN_MEMORY = 64 << 20     # files up to this size can be edited in place; larger ones can only be written front to back
+AHEAD = 4 << 20          # copies larger than this are sent while they arrive, so the program does not wait at the end
 EARLY = 64 << 20         # the most that may arrive ahead of a missing block
 PREFETCH = 8 << 20
 OPENED = 4 << 20          # reading this much counts as opening a file
@@ -68,10 +69,12 @@ class Draft:
         self.upload = None            # the running upload, once streaming
         self.streamed = False         # the bytes were passed on and are no longer here
         self.saving = False
+        self.ahead = False            # sent while it arrives, but also still in memory
+        self.changed_back = False     # something already sent was changed, so all of it is sent at the end
 
     @property
     def in_transit(self) -> bool:
-        return self.saving or (self.streamed and self.dirty and not self.lost)
+        return self.saving or self.ahead or (self.streamed and self.dirty and not self.lost)
 
     # -------------------------------------------------------- called by the file system
 
@@ -84,6 +87,8 @@ class Draft:
                 self.files.say(f"{self.path} is too large to change in place. Copy it to your computer, change it and copy it back.")
                 raise fail(errno.EACCES)
             self.dirty = True
+            if at < self.front:
+                self._recall()
             self.size = max(self.size, at + len(data))
             try:
                 if at > self.front:
@@ -110,8 +115,14 @@ class Draft:
                     self.front += len(new)
                     self.files.wait(self._feed(new))
             else:
+                had = self.front
                 self.buf[at:at + len(data)] = data
                 self.front = len(self.buf)
+                if self.ahead:
+                    self.files.wait(self._feed(bytes(self.buf[had:])))
+                elif self.declared > AHEAD and not self.changed_back and self.size == self.declared:
+                    self.ahead = True
+                    self._send(self.declared)
             at = min(self.early, default=self.front + 1)
             if at > self.front:
                 return
@@ -119,12 +130,21 @@ class Draft:
 
     def _start_stream(self) -> None:
         self.streamed = True
+        self._send(self.declared or None)
+        self.buf = bytearray()
+
+    def _send(self, total: int | None) -> None:
         self.queue = asyncio.Queue(8)
-        total = self.declared or None
         self.upload = self.files.start(self.files.e.receive(self.path, self._source(), total, self.mtime))
         for i in range(0, len(self.buf), 1 << 20):
             self.files.wait(self._feed(bytes(self.buf[i:i + (1 << 20)])))
-        self.buf = bytearray()
+
+    def _recall(self) -> None:
+        """What was sent ahead is no longer right. The blocks that still are will be found when all of it is sent."""
+        if self.ahead:
+            self.changed_back, self.ahead = True, False
+            self.abandon()
+            self.upload = None
 
     async def _source(self):
         while (chunk := await self.queue.get()) is not None:
@@ -160,6 +180,7 @@ class Draft:
             if size == 0:
                 self.loaded = True
             self._load()
+            self._recall()
             self.dirty = True
             if size < self.front:
                 del self.buf[size:]
@@ -198,7 +219,15 @@ class Draft:
                     raise OSError("The copy stopped before the end of the file.")
                 self.files.wait(self._feed(None))
                 self.node = self.upload.result()
+            elif self.ahead and self.front == self.size:
+                self.saving = True
+                try:
+                    self.files.wait(self._feed(None))
+                    self.node = self.upload.result()
+                finally:
+                    self.saving = self.ahead = False
             else:
+                self._recall()
                 data = bytes(self._whole())
 
                 async def once():
@@ -585,13 +614,36 @@ def detach(target: str) -> None:
             pass
 
 
+PATHS = {"statfs", "getattr", "readdir", "mkdir", "rmdir", "unlink", "utimens", "create", "open", "truncate", "write", "read", "flush",
+         "release", "chmod", "chown", "fsync"}
+
+
+class Window:
+    """One folder of the drive, looking like a whole drive. `root` follows the folder when it is moved or renamed."""
+
+    use_ns = True
+
+    def __init__(self, files: Files, root: str):
+        self.files, self.root = files, root
+
+    def _in(self, path: str) -> str:
+        return self.root + path if path != "/" else self.root
+
+    def __getattr__(self, name):
+        fn = getattr(self.files, name)
+        if name == "rename":
+            return lambda old, new: fn(self._in(old), self._in(new))
+        return (lambda path, *args: fn(self._in(path), *args)) if name in PATHS else fn
+
+
 class Mount:
     """Runs the file system on a thread of its own."""
 
-    def __init__(self, engine, target: str):
+    def __init__(self, engine, target: str, root: str = "", label: str = ""):
         self.files, self.target = Files(engine, asyncio.get_running_loop()), target
+        self.window = Window(self.files, root) if root else None
         self.error = ""
-        self._label = engine.config["label"].replace(",", " ")
+        self._label = (label or engine.config["label"]).replace(",", " ")
         self.thread = threading.Thread(target=self._run, name="drive", daemon=True)
         self.thread.start()
 
@@ -604,7 +656,7 @@ class Mount:
                 options = {"volname": self._label, "FileSystemName": "VaultMesh", "uid": -1, "gid": -1}
             elif sys.platform == "darwin":
                 options = {"volname": self._label}
-            mfusepy.FUSE(self.files, self.target, foreground=True, **options)
+            mfusepy.FUSE(self.window or self.files, self.target, foreground=True, **options)
         except Exception as e:  # noqa: BLE001
             self.error = str(e) or type(e).__name__
 

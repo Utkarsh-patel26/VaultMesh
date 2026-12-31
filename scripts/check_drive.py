@@ -203,6 +203,17 @@ def main() -> int:
             for line in rt.engine.lines:
                 if line["error"] or "rclone" in line["text"]:
                     print("      log:", line["text"][:300])
+            os.makedirs(root + "Films\\old")
+            rt.call(rt.engine.drive.show(drive := rt.engine.drive.add("/Films", "TEST Films", "")))
+            second = rt.engine.drive.extra[drive].target + "\\"
+            explorer(2, folder, second + "copied")
+            name = subprocess.run(["powershell", "-NoProfile", "-c", f"([IO.DriveInfo]'{second}').VolumeLabel"], capture_output=True, text=True).stdout.strip()
+            say(name == "TEST Films" and sorted(os.listdir(second)) == ["copied", "old"] and len(os.listdir(root + "Films\\copied\\sub")) == 20, f"a drive for one folder, {name} at {second[:2]}")
+            os.rename(root + "Films", root + "Movies")
+            time.sleep(1.2)
+            say((Path(second) / "copied" / "sub" / "n3.txt").read_text() == "note 3\n" * 50, "it follows its folder when that gets another name")
+            rt.call(rt.engine.drive.drop(drive))
+            say(not os.path.exists(second) and rt.engine.manifest.find("/Movies/copied/sub/n3.txt") is not None, "removing it keeps the files")
             rt.call(rt.engine.drive.unmount(force=True))
             rt.stop()
         shutil.rmtree(back, ignore_errors=True)

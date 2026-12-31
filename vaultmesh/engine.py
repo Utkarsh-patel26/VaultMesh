@@ -15,7 +15,7 @@ import uuid
 import zlib
 from collections import deque
 from collections.abc import AsyncIterator
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
@@ -77,6 +77,8 @@ GRACE = 900                  # how long other computers have to say that they us
 
 
 FORESEEN = 2 << 20  # bytes fetched of a file that is probably opened next
+
+PACK_FROM, PACK_FILES, PACK_SIZE = 4, 500, 16 << 20  # small files that share a message
 
 
 @dataclass
@@ -467,6 +469,8 @@ class Engine:
         self._chores = asyncio.create_task(self._run_chores())
         if self.config["auto_mount"] and not self.demo and self.drive.ready():
             self.spawn(self.drive.mount(), "Could not mount the drive")
+        if self.config["auto_mount"] and self.config["drives"] and not self.demo:
+            self.spawn(self.drive.show_all(), "Could not mount every drive")
 
     @property
     def fleet(self) -> Fleet | None:
@@ -509,12 +513,14 @@ class Engine:
         self.library.clear()
         self.manifest.wipe()
         self.cache.clear()
-        self.config.update(session=None, account=None, hold=None, master_key=None, seal_uploads=False, provider=None, stores={}, hello=None)
+        self.config.update(session=None, account=None, hold=None, master_key=None, seal_uploads=False, provider=None, stores={}, hello=None, drives=[])
         self.status, self.user, self.locked, self._foreign_vault = "signed-out", None, False, None
         self.log("Signed out. Your files stay on Telegram.")
 
     async def _stop_work(self, close: bool = True, force: bool = False) -> None:
         await self.drive.unmount(force)  # may refuse, so it goes first
+        for i in list(self.drive.extra):
+            await self.drive.hide(i, force)
         if self._chores:
             self._chores.cancel()
             self._chores = None
@@ -530,6 +536,8 @@ class Engine:
         if self.status == "stopped":
             return
         await self.drive.unmount(force=True)  # queued copies stay in the write cache and resume next time
+        for i in list(self.drive.extra):
+            await self.drive.hide(i, force=True)
         if self.status == "ready" and self.manifest.local("dirty") and not self.locked:
             try:
                 async with asyncio.timeout(30):
@@ -1164,6 +1172,58 @@ class Engine:
         secs = max(time.time() - t.started, 0.01)
         self.log(f"Stored {path} ({size / 1048576:.1f} MB, {size / 1048576 / secs:.1f} MB/s).")
         return node
+
+    @asynccontextmanager
+    async def together(self, files: list[tuple[str, str, int, float]]):
+        """Many small files, (path, where it is, size, mtime), go out in shared messages first. Inside the block they are stored
+        the ordinary way, which finds their contents and sends nothing. A message for each would take a second or more."""
+        groups: dict[tuple, list] = {}
+        small = [f for f in files if 0 < f[2] < chunks.LEAST]
+        if self.config["share_blocks"] and len(small) >= PACK_FROM and not self.offline:
+            for f in small:
+                with suppress(Locked):
+                    seal = self.keys.sealing_for(f[0])
+                    chat = await self.harbor.chat_for(f[0])
+                    if chat == "hold" and self.fleet:
+                        chat = self.fleet.place(f[0], f[2])
+                    groups.setdefault((chat, seal), []).append(f)
+        packs: list[tuple[str, list[dict]]] = []
+        t = Transfer("/" + small[0][0].strip("/") if small else "", "pack", None, level=-1, background=True)
+        known = set()
+
+        def contents(full: str, size: int) -> bytes | None:
+            try:
+                with open(full, "rb") as f:
+                    data = f.read(size + 1)
+                return data if len(data) == size else None  # it is being written; its own turn comes
+            except OSError:
+                return None
+        try:
+            for (chat, seal), rows in groups.items():
+                master = seal if isinstance(seal, bytes) else self._master() if seal else None
+                key, batch, held = sealing.key_id(master) if master else "", [], 0
+                for i, (path, full, size, mtime) in enumerate(rows):
+                    data = await asyncio.to_thread(contents, full, size)
+                    if data is not None:
+                        mark = (chunks.digest(data), size, chat, key)
+                        if mark not in known and not self.cargo.index.find(*mark):
+                            known.add(mark)
+                            batch.append((path, data, mtime))
+                            held += size
+                    if batch and (held >= PACK_SIZE or len(batch) >= PACK_FILES or i == len(rows) - 1):
+                        if len(batch) >= PACK_FROM:
+                            await self.gate(t)
+                            parts = await self.cargo.pack(batch, chat, seal)
+                            name = uuid.uuid4().hex
+                            self._land(name, batch[0][0], parts)
+                            packs.append((name, parts))
+                            self.cargo.index.add(parts)
+                        batch, held = [], 0
+            yield
+        finally:
+            for name, parts in packs:
+                self._settle(name, keep=False)
+                self._purged(self.manifest.unused(parts))
 
     async def gate(self, t: Transfer) -> None:
         """Holds a transfer while it is paused or another one goes first."""

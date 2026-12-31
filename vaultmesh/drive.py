@@ -90,6 +90,8 @@ class Drive:
         self._queue: list[dict] = []
         self._watchers: list[asyncio.Task] = []
         self._lock = asyncio.Lock()
+        self.extra: dict[str, Mount] = {}   # drives that show one folder
+        self._extra_lock = asyncio.Lock()
 
     @property
     def direct(self) -> bool:
@@ -105,6 +107,8 @@ class Drive:
         return {"mounted": self.mounted, "busy": self.busy, "windows": WINDOWS, "fuse_help": tools.fuse_help(),
                 "folder": None if WINDOWS else self.folder,
                 "rclone": self.direct or bool(tools.rclone_path(self.e.config.root)), "winfsp": tools.winfsp_installed(),
+                "extra": [{"id": d["id"], "label": d["label"], "letter": d["letter"], "mounted": self.extra[d["id"]].target if d["id"] in self.extra else "",
+                           "path": self.e.manifest.path_of(n) if (n := self.e.manifest.by_id(d["folder"])) and not n.dead else ""} for d in self.e.config["drives"]],
                 "letters": [x for x in "DEFGHIJKLMNOPQRSTUVWXYZ" if x not in used or self.mounted == f"{x}:"]}
 
     def ready(self) -> bool:
@@ -204,7 +208,86 @@ class Drive:
 
     def unsaved(self) -> int:
         """Files a program has written to the drive that Telegram does not have yet."""
-        return len(self._direct.files.unsaved()) if self._direct else 0
+        return sum(len(m.files.unsaved()) for m in [self._direct, *self.extra.values()] if m)
+
+    # ------------------------------------------------------------ further drives, each showing one folder
+
+    def add(self, path: str, label: str, letter: str) -> str:
+        n = self.e.manifest.need(path)
+        if not n.is_dir or n.id == "root":
+            raise ValueError("Choose a folder. The whole drive has its own letter already.")
+        if any(d["folder"] == n.id for d in self.e.config["drives"]):
+            raise ValueError("That folder is a drive already.")
+        row = {"id": secrets.token_hex(4), "folder": n.id, "label": label.strip()[:32] or n.name[:32], "letter": letter[:1].upper()}
+        self.e.config.update(drives=[*self.e.config["drives"], row])
+        return row["id"]
+
+    async def drop(self, drive_id: str) -> None:
+        await self.hide(drive_id)
+        self.e.config.update(drives=[d for d in self.e.config["drives"] if d["id"] != drive_id])
+        self.e.emit()
+
+    async def show(self, drive_id: str) -> None:
+        d = next((d for d in self.e.config["drives"] if d["id"] == drive_id), None)
+        if d is None:
+            raise ValueError("That drive is not in the list any more.")
+        async with self._extra_lock:
+            if drive_id in self.extra:
+                return
+            self.e._need_ready()
+            if not tools.winfsp_installed():
+                raise OSError(tools.fuse_help() or "WinFsp is missing. Install it from the Drive panel.")
+            n = self.e.manifest.by_id(d["folder"])
+            if n is None or n.dead:
+                raise ValueError(f"The folder of {d['label']} was deleted.")
+            if WINDOWS:
+                used = used_letters()
+                free = [x for x in "DEFGHIJKLMNOPQRSTUVWXYZ" if x not in used and x != self.e.config["letter"]]
+                if not free:
+                    raise OSError("Every drive letter is taken.")
+                target = f"{d['letter'] if d['letter'] in free else free[-1]}:"
+            else:
+                target = str(Path.home() / d["label"].replace("/", " "))
+                await asyncio.to_thread(_clear, target)
+            m = Mount(self.e, target, self.e.manifest.path_of(n), d["label"])
+            deadline = time.monotonic() + 30
+            while not await _is_mounted(target):
+                if not m.alive or time.monotonic() > deadline:
+                    await m.stop()
+                    raise OSError(f"{d['label']} could not be mounted. {m.error}")
+                await asyncio.sleep(0.05)
+            self.extra[drive_id] = m
+            self.e.spawn(self._follow(drive_id, d["folder"], m), "A drive stopped")
+            self.e.log(f"{d['label']} mounted at {target}")
+            self.e.emit()
+
+    async def _follow(self, drive_id: str, folder: str, m: Mount) -> None:
+        """Keep showing the folder when it gets another name, and end with it."""
+        while self.extra.get(drive_id) is m:
+            n = self.e.manifest.by_id(folder)
+            if not m.alive or n is None or n.dead:
+                self.extra.pop(drive_id, None)
+                await m.stop()
+                self.e.emit()
+                return
+            m.window.root = self.e.manifest.path_of(n)
+            await asyncio.sleep(0.5)
+
+    async def hide(self, drive_id: str, force: bool = False) -> None:
+        async with self._extra_lock:
+            if m := self.extra.get(drive_id):
+                if not force and (waiting := len(m.files.unsaved())):
+                    raise ValueError(f"{waiting} file(s) are still waiting to upload. Try again when they finish.")
+                del self.extra[drive_id]
+                await m.stop()
+                self.e.emit()
+
+    async def show_all(self) -> None:
+        for d in self.e.config["drives"]:
+            try:
+                await self.show(d["id"])
+            except (OSError, ValueError) as e:
+                self.e.fail(f"Could not mount {d['label']}", e)
 
     async def _launch(self, rclone: Path, target: str) -> None:
         rc_port = _free_port()
