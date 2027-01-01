@@ -218,6 +218,17 @@ class Manifest:
     def children(self, node_id: str) -> list[Node]:
         return self._query("parent=? AND dead=0 ORDER BY kind, fold", node_id)
 
+    def details(self, node_id: str):
+        """Directory entries without retrieving the block tables for every file."""
+        return self.db.execute("SELECT name,fold,kind,size,mtime FROM nodes WHERE parent=? AND dead=0 ORDER BY kind,fold",
+                               (node_id,))
+
+    def tagged_children(self, node_id: str):
+        for row in self.db.execute(
+                f"SELECT {COLUMNS},(SELECT value FROM shared WHERE key='tag:' || nodes.id) "
+                "FROM nodes WHERE parent=? AND dead=0 ORDER BY kind,fold", (node_id,)):
+            yield self._node(row[:-1]), json.loads(row[-1]) if row[-1] else []
+
     def path_of(self, node: Node) -> str:
         segs = []
         seen = set()
@@ -317,11 +328,15 @@ class Manifest:
     def shared_with_others(self) -> bool:
         return bool(set(self.shared_prefix("device:")) - {self.clock.device})
 
+    def stored_parts(self):
+        for (parts,) in self.db.execute("SELECT parts FROM nodes WHERE purged=0 AND parts<>'[]'"):
+            yield json.loads(parts)
+
     def live_refs(self) -> set[tuple[str, int]]:
         """Messages something still needs, trash included."""
         out = set()
-        for (parts,) in self.db.execute("SELECT parts FROM nodes WHERE purged=0 AND parts<>'[]'"):
-            out.update(ref(p) for p in json.loads(parts))
+        for parts in self.stored_parts():
+            out.update(ref(p) for p in parts)
         return out
 
     def every_ref(self) -> set[tuple[str, int]]:
@@ -584,6 +599,9 @@ class Manifest:
         return json.loads(row[0]) if row else default
 
     def shared_prefix(self, prefix: str) -> dict:
+        if prefix.endswith(":"):  # use the key index even with many tags or playback positions
+            return {k[len(prefix):]: json.loads(v) for k, v in self.db.execute(
+                "SELECT key,value FROM shared WHERE key>=? AND key<?", (prefix, prefix[:-1] + ";")) if v != "null"}
         return {k[len(prefix):]: json.loads(v) for k, v in self.db.execute(
             "SELECT key,value FROM shared WHERE substr(key,1,?)=?", (len(prefix), prefix)) if v != "null"}
 

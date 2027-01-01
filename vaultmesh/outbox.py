@@ -16,6 +16,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import chunks
+from .cargo import Locked
 from .carrier import SignedOut
 from .manifest import ManifestError, split
 
@@ -132,7 +133,7 @@ class Outbox:
         while self._small:
             await asyncio.sleep(GATHER)
             batch, self._small = [i for i in self._small if i in self.items], []
-            with suppress(OSError, ValueError, ManifestError):  # without shared messages each goes alone, below
+            with suppress(OSError, ValueError, ManifestError, Locked):  # without shared messages each goes alone, below
                 async with self.e.together([(i.path, i.data, len(i.data), i.mtime) for i in batch]):
                     await self._send_all(batch)
             await self._send_all([i for i in batch if i in self.items and not i.task])

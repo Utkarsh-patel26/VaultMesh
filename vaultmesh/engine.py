@@ -16,6 +16,7 @@ import zlib
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
@@ -119,6 +120,7 @@ class Engine:
         self.cache = BlockCache(self.config.cache_root / "blocks", self.config["read_cache_mb"] << 20, self._disk_key())
         self.carrier = None
         self.cargo: Cargo | None = None
+        self._confirmed = ContextVar("confirmed_packs", default=frozenset())
         self.harbor = Harbor(self.manifest, self)
         self.drive = Drive(self)
         self.outbox = Outbox(self)
@@ -302,7 +304,8 @@ class Engine:
         if not (self.config["api_id"] and self.config["api_hash"]):
             raise ValueError("Add your Telegram app key first.")
         return TelegramCarrier(self.config["api_id"], self.config["api_hash"], session,
-                               lambda s: self.log(f"Telegram asked to slow down. Continuing in {s} s."))
+                               lambda s: self.log(f"Telegram asked to slow down. Continuing in {s} s."),
+                               lambda key, data: self.cache.uploaded(key, data))
 
     async def _resume(self) -> None:
         self.status = "connecting"
@@ -564,8 +567,8 @@ class Engine:
         """Learn which blocks are stored. Trash counts: its messages stay until they are swept."""
         if self.cargo:
             self.cargo.index = chunks.Index()
-            for n in self.manifest.stored():
-                self.cargo.index.add(n.parts)
+            for parts in self.manifest.stored_parts():
+                self.cargo.index.add(parts)
             for f in self.manifest.local("flight", {}).values():
                 self.cargo.index.add(f["parts"])
 
@@ -1185,6 +1188,7 @@ class Engine:
         """Store a file at `path`. It appears on the drive only once Telegram has all of it."""
         self._check_writable()
         await self._joined()
+        self._check_writable()
         if self.offline and total != 0 and not (self.fleet and self.fleet.place(path, total) != "hold"):
             raise OSError(NO_INTERNET)
         self.touched = time.monotonic()
@@ -1217,7 +1221,7 @@ class Engine:
                 chat = self.fleet.place(path, total)
             return await self.cargo.stow(self._paced(sampled(source, head), t), total, path, chat, seal, progress,
                                          mtime=mtime or time.time(), share=self.config["share_blocks"], held=t.held,
-                                         landed=lambda parts: self._land(t.id, path, parts))
+                                         landed=lambda parts: self._land(t.id, path, parts), confirmed=self._confirmed.get())
 
         t.task = asyncio.create_task(work())
         self.emit()
@@ -1260,6 +1264,12 @@ class Engine:
     async def together(self, files: list[tuple[str, str | bytes, int, float]]):
         """Many small files, (path, contents or where they are, size, mtime), go out in shared messages first. Inside the block they are stored
         the ordinary way, which finds their contents and sends nothing. A message for each would take a second or more."""
+        try:
+            self._check_writable()
+        except Locked:
+            # Let the normal per-file path report why the backup or sync must wait.
+            yield
+            return
         groups: dict[tuple, list] = {}
         small = [f for f in files if 0 < f[2] < chunks.LEAST]
         if self.config["share_blocks"] and len(small) >= PACK_FROM and not self.offline:
@@ -1275,8 +1285,6 @@ class Engine:
         known = set()
 
         def contents(full: str, size: int) -> bytes | None:
-            if isinstance(full, bytes):
-                return full
             try:
                 with open(full, "rb") as f:
                     data = f.read(size + 1)
@@ -1288,7 +1296,7 @@ class Engine:
                 master = seal if isinstance(seal, bytes) else self._master() if seal else None
                 key, batch, held = sealing.key_id(master) if master else "", [], 0
                 for i, (path, full, size, mtime) in enumerate(rows):
-                    data = await asyncio.to_thread(contents, full, size)
+                    data = full if isinstance(full, bytes) else await asyncio.to_thread(contents, full, size)
                     if data is not None:
                         mark = (chunks.digest(data), size, chat, key)
                         if mark not in known and not self.cargo.index.find(*mark):
@@ -1298,17 +1306,34 @@ class Engine:
                     if batch and (held >= PACK_SIZE or len(batch) >= PACK_FILES or i == len(rows) - 1):
                         if len(batch) >= PACK_FROM:
                             await self.gate(t)
+                            await self._joined()
+                            self._check_writable()
                             parts = await self.cargo.pack(batch, chat, seal)
                             name = uuid.uuid4().hex
                             self._land(name, batch[0][0], parts)
                             packs.append((name, parts))
                             self.cargo.index.add(parts)
                         batch, held = [], 0
-            yield
+            # Check each new message once for all the files it contains. Other uploads still check their own references.
+            by_chat: dict[str, set] = {}
+            for _, parts in packs:
+                chat, msg = ref(parts[0])
+                by_chat.setdefault(chat, set()).add((chat, msg))
+            confirmed = set()
+            for chat, refs in by_chat.items():
+                await self.cargo.check_shared(chat, refs)
+                confirmed.update(refs)
+            token = self._confirmed.set(confirmed)
+            try:
+                yield
+            finally:
+                confirmed.clear()  # retry tasks can outlive this batch
+                self._confirmed.reset(token)
         finally:
-            for name, parts in packs:
+            for name, _ in packs:
                 self._settle(name, keep=False)
-                self._purged(self.manifest.unused(parts))
+            if packs:
+                self._purged(self.manifest.unused([parts[0] for _, parts in packs]))
 
     async def gate(self, t: Transfer) -> None:
         """Holds a transfer while it is paused or another one goes first."""

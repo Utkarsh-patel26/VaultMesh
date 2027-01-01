@@ -62,11 +62,20 @@ class Carrier(Protocol):
 
 async def reblock(chunks: AsyncIterator[bytes], size: int) -> AsyncIterator[tuple[bytes, bool]]:
     """Regroup a byte stream into blocks of `size`, flagging the last one. An empty stream yields nothing."""
-    buf = bytearray()
+    buf: bytes | bytearray = bytearray()
     async for c in chunks:
+        if not c:
+            continue
+        if len(buf) == size:
+            yield bytes(buf), False
+            buf = bytearray()
+        if not buf and len(c) == size:
+            # Keep one whole block until we know whether it is the last one.
+            buf = c
+            continue
         buf += c
         while len(buf) > size:
-            yield bytes(buf[:size]), False
+            yield bytes(memoryview(buf)[:size]), False
             del buf[:size]
     if buf:
         yield bytes(buf), True

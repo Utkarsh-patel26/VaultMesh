@@ -139,7 +139,8 @@ class Draft:
 
     def _send(self, total: int | None) -> None:
         self._overtake()
-        self.queue = asyncio.Queue(8)
+        # Editable copies already have a complete buffer. Keep at most two more writes queued behind the sender.
+        self.queue = asyncio.Queue(2 if self.ahead else 8)
         self.upload = self.files.start(self.files.e.receive(self.path, self._source(), total, self.mtime))
         for i in range(0, len(self.buf), 1 << 20):
             self.files.wait(self._feed(bytes(self.buf[i:i + (1 << 20)])))
@@ -461,10 +462,14 @@ class Files:
         if self.e.locked:
             return [".", ".."]
         def look():
-            rows, under = self.m.children(self.m.need(path).id), fold(path.rstrip("/")) + "/"
-            self._remember({under + fold(n.name): (n.is_dir, n.size, n.mtime) for n in rows})
-            return rows
-        names = {fold(n.name): n.name for n in self.call(look)}
+            under = fold(path.rstrip("/")) + "/"
+            names, details = {}, {}
+            for name, key, kind, size, mtime in self.m.details(self.m.need(path).id):
+                names[key] = name
+                details[under + key] = (kind == "d", size, mtime)
+            self._remember(details)
+            return names
+        names = self.call(look)
         for d in list(self.drafts.values()):
             head, _, name = d.path.rpartition("/")
             if fold(head or "/") == fold(path) and d.dirty and not d.gone:

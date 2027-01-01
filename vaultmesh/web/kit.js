@@ -33,10 +33,15 @@ export function size(n) {
   return `${i && n < 100 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
 }
 
+const clock = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit" });
+const shortDate = new Intl.DateTimeFormat([], { day: "numeric", month: "short" });
+const fullDate = new Intl.DateTimeFormat([], { day: "numeric", month: "short", year: "numeric" });
+
 export function when(t) {
   const d = new Date(t * 1000), now = new Date();
-  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  return d.toLocaleDateString([], { day: "numeric", month: "short", ...(d.getFullYear() !== now.getFullYear() && { year: "numeric" }) });
+  if (!Number.isFinite(d.getTime())) return "";
+  if (d.toDateString() === now.toDateString()) return clock.format(d);
+  return (d.getFullYear() === now.getFullYear() ? shortDate : fullDate).format(d);
 }
 
 export const count = (n, one, many = one + "s") => {

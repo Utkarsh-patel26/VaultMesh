@@ -262,6 +262,7 @@ async def test_backup_waits_when_changes_are_not_allowed(boat, folder):
     await e.configure({"read_only": True})
     await e.backups.run()
     assert "Read-only" in e.backups.rows()[0]["problem"] and not e.manifest.files()
+    assert not list((e.carrier.root / "hold").glob("*.bin"))
     await e.configure({"read_only": False})
     await e.backups.run()
     assert len(e.manifest.files()) == 5

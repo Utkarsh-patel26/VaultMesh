@@ -207,3 +207,53 @@ def test_a_slow_line_gets_few_pieces_and_a_fast_one_many(tg):
     for _ in range(60):
         tg._pace(9)
     assert tg.width == T.LEAST_WIDTH
+
+
+async def test_concurrent_reads_share_one_location_lookup(tg, monkeypatch):
+    import asyncio
+
+    msg = await tg.put("hold", "f", "", 3, stream(b"abc"))
+    tg._media.clear()
+    gate = asyncio.Event()
+    real = tg.client.get_messages
+
+    async def slow(*a, **kw):
+        await gate.wait()
+        return await real(*a, **kw)
+
+    monkeypatch.setattr(tg.client, "get_messages", slow)
+    tasks = [asyncio.create_task(tg.block("hold", msg, 0)) for _ in range(5)]
+    asyncio.get_running_loop().call_later(0.01, gate.set)
+    assert await asyncio.gather(*tasks) == [b"abc"] * 5
+    assert tg.client.fresh == 1
+
+
+async def test_tiny_upload_uses_open_connection(tg):
+    await tg.put("hold", "f", "", None, stream(b"abc"))
+    assert not tg.lanes
+
+
+async def test_only_ends_of_confirmed_uploads_are_cached(tg):
+    data = random.Random(15).randbytes(BLOCK * 3 + 12)
+    cached = {}
+    tg.on_block = cached.__setitem__
+    with pytest.raises(OSError):
+        await tg.put("hold", "f", "", len(data) + 1, stream(data, BLOCK))
+    assert not cached
+    msg = await tg.put("hold", "f", "", None, stream(data, BLOCK))
+    assert cached == {("hold", msg, 0): data[:BLOCK], ("hold", msg, 3): data[-12:]}
+
+
+async def test_sync_reuses_recent_telegram_locations(tg, monkeypatch):
+    msg = await tg.put("hold", "f", "", 3, stream(b"abc"))
+    m = tg.client.msgs[msg]
+    m.file = SimpleNamespace(name="f")
+    tg._media.clear()
+
+    async def messages(peer, **options):
+        assert "ids" not in options
+        return [] if "filter" in options else [m]
+
+    monkeypatch.setattr(tg.client, "get_messages", messages)
+    assert await tg.snapshots(0) == []
+    assert await tg.block("hold", msg, 0) == b"abc"

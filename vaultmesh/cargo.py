@@ -9,6 +9,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterator
+from functools import lru_cache
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
@@ -31,6 +32,16 @@ EVEN_KINDS = set("mp4 mkv avi mov wmv flv webm m4v 3gp ts m2ts mpg mpeg vob mp3 
 
 class Locked(Exception):
     """The file is sealed and this computer does not hold the key."""
+
+
+@lru_cache(maxsize=16)
+def _uncompressed(table: str, total: int) -> bool:
+    """Repeated drive reads can address an uncompressed part directly, even in the middle of a film."""
+    for _, size, stored in chunks.rows({"b": table}):
+        if size != stored:
+            return False
+        total -= size
+    return total == 0
 
 
 NO_INTERNET = "No internet connection. Only files kept on this computer open now."
@@ -143,8 +154,10 @@ class BlockCache:
 
     def add(self, key: tuple, data: bytes, on_disk: bool) -> None:
         self._keep(key, data, on_disk)
+        if not on_disk or not self.limit:
+            return
         name = self._name(key)
-        if not on_disk or not self.limit or name in self._disk:
+        if name in self._disk:
             return
         try:
             f = self.root / name[:2] / name
@@ -160,6 +173,10 @@ class BlockCache:
         self._disk[name] = len(data)
         self.bytes += len(data)
         self.shrink()
+
+    def uploaded(self, key: tuple, data: bytes) -> None:
+        """Recent uploads are already available. Retain their ends within the existing memory budget."""
+        self._keep(key, data, True)
 
     def shrink(self) -> None:
         while self.bytes > self.limit and self._disk:
@@ -196,7 +213,8 @@ class Cargo:
 
     async def stow(self, source: AsyncIterator[bytes], total: int | None, path: str, chat: str, seal: bool | bytes,
                    progress: Callable[[int], None] = lambda n: None, *, mtime: float = 0, share: bool = True,
-                   held: set | None = None, landed: Callable[[list[dict]], None] = lambda parts: None) -> list[dict]:
+                   held: set | None = None, landed: Callable[[list[dict]], None] = lambda parts: None,
+                   confirmed: set = frozenset()) -> list[dict]:
         """Send a stream and return the parts to record. Blocks that are stored already are not sent again; the messages
         they are in go to `held`, which must keep them from being deleted until the parts are recorded. `landed` hears
         about every message that arrived, so they can be used or removed if the rest fails."""
@@ -216,7 +234,7 @@ class Cargo:
             nonlocal got, saved
             async for data in blocks:
                 got += len(data)
-                h = await asyncio.to_thread(chunks.digest, data)
+                h = chunks.digest(data) if len(data) < chunks.LEAST else await asyncio.to_thread(chunks.digest, data)
                 old = share and self.index.find(h, len(data), chat, key)
                 if old:
                     held.add((old[0]["c"], old[0]["m"]))
@@ -280,12 +298,15 @@ class Cargo:
                                               lambda n, b=base: progress(min(got, b + n)))
             sent.append(msg)
             landed(chunks.join([p for p in pieces if p[0] is msg]))
-        if held:  # another computer may have deleted them while this upload ran
-            alive = await self.carrier.exists(chat, [m for _, m in held])
-            if lost := {r for r in held if r[1] not in alive}:
+        await self.check_shared(chat, held - confirmed if got < chunks.LEAST else held)
+        return chunks.join(pieces)
+
+    async def check_shared(self, chat: str, refs: set) -> None:
+        if refs:  # another computer may have deleted them while this upload ran
+            alive = await self.carrier.exists(chat, [m for _, m in refs])
+            if lost := {r for r in refs if r[1] not in alive}:
                 self.index.drop(lost)
                 raise OSError("Something this file shares with another was deleted meanwhile. Upload it again.")
-        return chunks.join(pieces)
 
     async def pack(self, files: list[tuple[str, bytes, float]], chat: str, seal: bool | bytes) -> list[dict]:
         """Put many small files, (path, contents, mtime), in one message. They are not files of the drive yet: storing them
@@ -382,6 +403,9 @@ class Cargo:
         if "b" not in p:
             yield lo, hi, None
             return
+        if len(p["b"]) <= 65536 and _uncompressed(p["b"], p["n"]):
+            yield p["at"] + lo, p["at"] + hi, None
+            return
         at, pos, run = p["at"], 0, None
         for _, size, stored in chunks.rows(p):
             a, b = max(lo, pos) - pos, min(hi, pos + size) - pos
@@ -393,6 +417,8 @@ class Cargo:
                     run = None
                 yield at, at + stored, (size, a, b)
             pos, at = pos + size, at + stored
+            if pos >= hi:
+                break
         if run:
             yield *run, None
 
@@ -400,6 +426,8 @@ class Cargo:
         """Every transfer unit needed for bytes [start, end): (part, unit size, index, from, to, compressed block)."""
         plan, at = [], 0
         for p in parts:
+            if at >= end:
+                break
             unit = PAYLOAD if "s" in p else BLOCK
             lo, hi = max(start, at) - at, min(end, at + p["n"]) - at
             if lo < hi:
@@ -462,11 +490,11 @@ class Cargo:
                 t.add_done_callback(lambda t: (self._warming.discard(t), t.cancelled() or t.exception()))
 
     async def fetch(self, parts: list[dict], start: int, end: int) -> AsyncIterator[bytes]:
-        """Yield bytes [start, end). Read-ahead starts small, so peeking at a header stays cheap."""
+        """Yield bytes [start, end). Only read ahead within the requested range."""
         plan = self._plan(parts, start, end)
         openers: dict[tuple, Opener | None] = {}
         for p, *_ in plan:
-            if (p["c"], p["m"]) not in openers:
+            if "s" in p and (p["c"], p["m"]) not in openers:
                 openers[p["c"], p["m"]] = self._opener(p)
         ahead: list[asyncio.Task] = []
         nxt = served = 0
@@ -482,13 +510,12 @@ class Cargo:
                         served += 1
                     nxt = served
                     continue
-                window = 1 if served < 2 else READ_AHEAD
-                while nxt < len(plan) and nxt < served + window:
+                while nxt < len(plan) and nxt < served + READ_AHEAD:
                     q, u, j, *_ = plan[nxt]
                     ahead.append(asyncio.create_task(self._block(q, j, (chunks.whole(q) - 1) // u)))
                     nxt += 1
                 data = await ahead.pop(0)
-                if opener := openers[p["c"], p["m"]]:
+                if opener := openers.get((p["c"], p["m"])):
                     data = opener.open(i, data)
                 want = min(hi, (i + 1) * unit) - max(lo, i * unit)
                 out = data[max(0, lo - i * unit): hi - i * unit]

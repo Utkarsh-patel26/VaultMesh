@@ -16,8 +16,6 @@ import time
 import uuid
 from pathlib import Path
 
-import watchfiles
-
 from . import places, retention
 from .manifest import safe_name
 
@@ -192,6 +190,8 @@ class Backups:
         self._watcher = self.e.spawn(self._listen(tops), "Could not watch the backed up folders") if tops else None
 
     async def _listen(self, tops: tuple[str, ...]) -> None:
+        import watchfiles
+
         rules = Rules(IGNORED)
 
         def matters(_, path: str) -> bool:

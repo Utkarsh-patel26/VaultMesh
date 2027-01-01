@@ -2,57 +2,106 @@
 
 # VaultMesh
 
-VaultMesh keeps your files in your own Telegram account and shows them as a drive (a letter in File
-Explorer, a folder on Linux and macOS) and as a fast, keyboard-friendly file browser. The engine is Python; the interface is plain HTML, CSS and
-JavaScript with no build step.
+**Your own storage drive, kept in your own Telegram account.**
 
-> Keep a second copy of anything you cannot replace. Telegram is not a backup service.
+VaultMesh adds a drive to your computer, like C: or D:. Whatever you copy to it is stored in a private channel in your Telegram
+account. You open, copy, rename and delete files as on any other drive. They take no lasting space on your computer.
 
-## Start
+![The VaultMesh window with a few example files](docs/images/files.png)
 
-You need Windows 10 or 11, Linux or macOS, and [uv](https://docs.astral.sh/uv/).
+> **Keep a second copy of anything you cannot replace.** Telegram is not a backup service, and if you lose your Telegram account you
+> lose these files too.
 
-```powershell
-uv sync --all-extras
-uv run vaultmesh setup                 # optional: rclone, only for "Copy to disk first"
-winget install WinFsp.WinFsp          # the driver behind the drive letter; asks for permission
-.\VaultMesh.cmd                        # or: uv run vaultmesh
-```
+## Good to know first
 
-On Linux and macOS:
+- **The app is still called "VaultMesh" on screen** and in its commands. VaultMesh is the project's new name. They are the same program.
+- **Speed depends on your internet.** Copying to the drive is an upload, and copying from it is a download.
+- **You need internet** to open files, except those you marked *Keep offline*.
+- **Encryption is your choice.** Files are private to your Telegram account. Turn on the *vault* in Settings if Telegram itself must not
+  be able to read them. Write down the recovery key: without it and the passphrase, nobody can open the files.
 
-```sh
-sudo apt install fuse3                # Linux: the driver behind the drive (Fedora: dnf, Arch: pacman -S fuse3)
-brew install --cask macos-fuse-t/homebrew-cask/fuse-t   # macOS: FUSE-T; macFUSE should work too but was not tried
-./vaultmesh.sh                         # macOS: or double-click VaultMesh.command
-```
-
-The first start downloads what it needs. The drive is then the folder `Personal Storage` in your home folder.
-
-The first time, VaultMesh asks for a Telegram app key. Sign in at <https://my.telegram.org/apps>, create an
-app, and paste its `api_id` and `api_hash`. Then scan the QR code with your phone, or use your phone number.
-
-To look around without an account: `uv run vaultmesh --demo`
-
-## What it does
+## What you can do with it
 
 | | |
 |---|---|
-| Drive | Any program can open, copy, rename and delete files. Files of any size; big ones are split automatically. |
-| File browser | Stowage plan, previews (pictures, video, audio, PDF, text), drag and drop, search, command palette, five colour themes. |
-| Trash and versions | Deleted files and replaced versions stay restorable for 7 days (adjustable). |
-| Vault | Optional. Files are encrypted before leaving the computer, and tampering is detected. |
-| Safety | Back up chosen folders by themselves, return to an earlier file list, save everything to a disk, lock the vault when you leave. |
-| Offline | Files and folders you choose stay on this computer and open without internet. |
-| Protection | Holds changes when files are altered the way ransomware does it, warns about stored credentials, checks files for damage. |
-| Several computers | Sign in to the same account elsewhere and see the same files. Edits merge; nothing is overwritten. |
-| Folders as channels | Optional. Each top folder gets its own private channel, or an existing channel becomes a folder. |
-| Import | Lists files from Saved Messages, groups and channels, sorted by kind, without copying them. |
+| **Use it as a drive** | Copy and paste in File Explorer, Finder or any program. Very large files work too. |
+| **Watch and look** | Play films and music, and open pictures, PDFs and documents without downloading them first. |
+| **Find things** | Search by name, kind, size or date. Add tags. |
+| **Undo mistakes** | Deleted files and older versions can be brought back for 7 days. You can change how long. |
+| **Encrypt** | The vault locks files before they leave your computer. |
+| **Back up by itself** | Choose folders, and new or changed files are copied for you. |
+| **Work offline** | Keep chosen files on this computer, so they open without internet. |
+| **Use several computers** | Sign in with the same Telegram account and see the same files. |
+| **Use your phone** | The Android app shows your files and backs up your camera over your home Wi-Fi, while your computer is on. |
 
-## Documentation
+## Install it on Windows
 
-- [User guide](docs/USER-GUIDE.md): every feature, setting, shortcut and command
-- [Architecture](docs/ARCHITECTURE.md): how it works, data formats, design decisions
-- [Progress](PROGRESS.md): what is done, what is verified, what is next
-- [Features](docs/FEATURES.md): all 160 planned features and their state
-- [AGENTS.md](AGENTS.md): instructions for a coding assistant picking up the work
+You need Windows 10 or 11, a Telegram account and about ten minutes.
+
+1. **Install two free helpers.** Open *PowerShell* from the Start menu and paste these lines, one at a time. Say yes when Windows asks.
+
+   ```powershell
+   winget install astral-sh.uv
+   winget install WinFsp.WinFsp
+   ```
+
+   The first runs the app. The second makes the drive letter possible.
+2. **Get VaultMesh.** On the GitHub page click *Code*, then *Download ZIP*. Right-click the file and choose *Extract All*.
+3. **Start it.** Open the extracted folder and double-click `VaultMesh.cmd`. The first start downloads what it needs, so give it a few minutes.
+4. **Connect Telegram**, as described below.
+
+## Install it on Linux or macOS
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then the driver for the drive:
+
+```sh
+sudo apt install fuse3                                  # Ubuntu and Debian. Fedora: dnf, Arch: pacman -S fuse3
+brew install --cask macos-fuse-t/homebrew-cask/fuse-t   # macOS
+```
+
+Download VaultMesh, open its folder and run `./vaultmesh.sh`. On macOS you can double-click `VaultMesh.command` instead. The drive is a folder called
+`Personal Storage` in your home folder.
+
+## Connect Telegram, once
+
+1. Sign in at <https://my.telegram.org/apps> with your phone number and create an app. Any name will do.
+2. Telegram shows an **api_id** and an **api_hash**. Copy both into VaultMesh. Treat them like a password and never share them.
+3. On your phone open Telegram, *Settings*, *Devices*, *Link Desktop Device*, and scan the code on the screen.
+
+That is all. VaultMesh makes a private channel named *VaultMesh* for your files. **Do not delete that channel or its messages: they are your files.**
+
+Want to look around first? Open a terminal in the VaultMesh folder and run `uv run vaultmesh --demo`. It needs no account.
+
+## Common questions
+
+**Can I delete the original after copying a file to the drive?**
+Yes, once the copy window has closed. Files up to 4 MB may still be on their way for a few seconds. They wait safely on your computer, even if it
+restarts. Keep a second copy of anything important.
+
+**Why is copying slow?**
+It is as fast as your internet upload, which is often much slower than your download. A cable or 5 GHz Wi-Fi helps.
+
+**Does it use space on my computer?**
+Not for storage. Small files wait there encrypted for a moment, 64 MB at most. Files you choose to keep offline do use space.
+
+**I closed the window. Is the drive gone?**
+No. VaultMesh keeps running next to the clock. Right-click its icon and choose *Quit* to stop it.
+
+**Can I run games from it?**
+Better not. Games read many small pieces all the time, and every piece has to come over the internet.
+
+**What if I delete a file by mistake?**
+Open *Trash* in the app and restore it.
+
+## More
+
+- [User guide](docs/USER-GUIDE.md): every feature, setting and shortcut
+- [Android app](mobile/android/README.md): how to build and connect it
+- [Run it on a server](deploy/README.md): for a home server or Raspberry Pi
+- [All features](docs/FEATURES.md) and their state
+
+For developers: [Architecture](docs/ARCHITECTURE.md), [API](docs/API.md), [Progress](PROGRESS.md) and [AGENTS.md](AGENTS.md).
+
+## Owner
+
+Made by Utkarsh Patel. This is private software, all rights reserved. See [LICENSE](LICENSE). VaultMesh is not made or endorsed by Telegram.

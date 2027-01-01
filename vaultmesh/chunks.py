@@ -8,13 +8,13 @@ holds, both before sealing. Table rows are 16 bytes of SHA-256, 3 bytes of size 
 stored size means the block is compressed with Zstandard.
 """
 
+import asyncio
 import base64
 import hashlib
 import json
 from bisect import bisect_left
 from collections.abc import AsyncIterator, Iterator
 
-import numpy as np
 import zstandard
 
 ROW = 22
@@ -23,20 +23,22 @@ WINDOW = 8
 LEAST, USUAL_BITS, MOST = 256 << 10, 20, 4 << 20   # cuts fall about 1 MB apart
 EVEN = 8 << 20
 # Never change this number or the ones above: new uploads would stop matching what is already stored.
-_ODD = np.uint64(0x9E3779B97F4A7C15)
-_RARE = np.uint64(1 << (64 - USUAL_BITS))
+_ODD = 0x9E3779B97F4A7C15
+_RARE = 1 << (64 - USUAL_BITS)
 
 
-def _cuts(data: bytes) -> np.ndarray:
+def _cuts(data: memoryview) -> list[int]:
     """Offsets just after every window of 8 bytes whose hash is rare enough."""
+    import numpy as np
+
     found = []
     for off in range(WINDOW):  # each pass looks at every eighth window, which needs no copying
         n = (len(data) - off) // WINDOW
         if n > 0:
             words = np.frombuffer(data, "<u8", n, off)
             # Minus one: a run of zeros hashes to 0 and must not be a cut at every byte.
-            found.append(np.flatnonzero(words * _ODD - np.uint64(1) < _RARE) * WINDOW + off + WINDOW)
-    return np.sort(np.concatenate(found)) if found else np.empty(0, np.int64)
+            found.append(np.flatnonzero(words * np.uint64(_ODD) - np.uint64(1) < _RARE) * WINDOW + off + WINDOW)
+    return np.sort(np.concatenate(found)).tolist() if found else []
 
 
 async def cut(source: AsyncIterator[bytes], even: bool, limit: int = EVEN) -> AsyncIterator[bytes]:
@@ -52,30 +54,33 @@ async def cut(source: AsyncIterator[bytes], even: bool, limit: int = EVEN) -> As
             return marks[i]
         return most if len(buf) >= most else len(buf) if end else 0
 
-    def search() -> None:
+    async def search() -> None:
         nonlocal seen
-        back = min(seen, WINDOW - 1)
-        if len(buf) - seen + back >= WINDOW:
-            found = _cuts(bytes(buf[seen - back:]))
-            marks.extend(int(x) for x in found + (seen - back) if x > seen)
+        # No eligible cut ends before LEAST. Keep the overlap across incoming chunks.
+        start = max(seen + 1, LEAST) - WINDOW
+        if len(buf) >= start + WINDOW:
+            with memoryview(buf)[start:] as view:
+                found = await asyncio.to_thread(_cuts, view)
+            marks.extend(x + start for x in found)
         seen = len(buf)
 
     async def pieces(end: bool):
         nonlocal seen
         while (n := ready(end)):
-            yield bytes(buf[:n])
+            piece = bytes(memoryview(buf)[:n])
             del buf[:n]
             seen = max(0, seen - n)
             marks[:] = [m - n for m in marks if m > n]
+            yield piece
     async for data in source:
         buf += data
         if len(buf) - seen >= LEAST:
             if not even:
-                search()
+                await search()
             async for p in pieces(False):
                 yield p
     if not even:
-        search()
+        await search()
     async for p in pieces(True):
         yield p
 
@@ -103,16 +108,16 @@ def whole(part: dict) -> int:
 def join(pieces: list[tuple[dict, int, bytes, int, int]]) -> list[dict]:
     """Turn (message, at, fingerprint, size, stored) in file order into parts, one for each unbroken run."""
     parts: list[dict] = []
-    end = tables = None
+    end, tables = None, []
     for msg, at, h, size, stored in pieces:
         if parts and end == at and parts[-1]["c"] == msg["c"] and parts[-1]["m"] == msg["m"]:
             parts[-1]["n"] += size
             tables[-1].append(row(h, size, stored))
         else:
-            tables = [*(tables or []), [row(h, size, stored)]]
+            tables.append([row(h, size, stored)])
             parts.append({k: msg[k] for k in ("u", "c", "m", "o", "s", "k", "w") if k in msg} | {"at": at, "n": size})
         end = at + stored
-    for p, t in zip(parts, tables or [], strict=True):
+    for p, t in zip(parts, tables, strict=True):
         p["b"] = base64.b64encode(b"".join(t)).decode()
     return parts
 

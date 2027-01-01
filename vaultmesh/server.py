@@ -11,7 +11,6 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-import segno
 from aiohttp import WSMsgType, web
 
 from . import (
@@ -346,11 +345,13 @@ class Server:
             self.e.listeners.discard(wake)
         return ws
 
-    def _row(self, n: Node, path: str) -> dict:
+    def _row(self, n: Node, path: str, tags=None, chosen=None) -> dict:
+        if tags is None:
+            tags = self.m.shared(f"tag:{n.id}")
         return {"id": n.id, "name": n.name, "path": path, "dir": n.is_dir, "size": n.size, "mtime": n.mtime,
-                "tags": self.m.shared(f"tag:{n.id}") or [], "sealed": any("s" in p for p in n.parts), "parts": len(n.parts),
+                "tags": tags or [], "sealed": any("s" in p for p in n.parts), "parts": len(n.parts),
                 "borrowed": bool(n.parts) and not all(p.get("o") for p in n.parts),
-                "offline": self.e.offline_files.state(n, self.m)}
+                "offline": self.e.offline_files.state(n, self.m, chosen)}
 
     async def list(self, request):
         if q := request.query.get("q"):
@@ -360,8 +361,10 @@ class Server:
         node = self.m.need(request.query.get("path", "/"))
         path = self.m.path_of(node)
         links = self.e.harbor.links()
-        rows = [self._row(n, f"{path.rstrip('/')}/{n.name}") | ({"channel": True} if n.id in links else {})
-                for n in self.m.children(node.id)]
+        pins = set(self.e.offline_files.pins())
+        inherited = self.e.offline_files.chosen(node, self.m, pins)
+        rows = [self._row(n, f"{path.rstrip('/')}/{n.name}", tags, inherited or n.id in pins)
+                | ({"channel": True} if n.id in links else {}) for n, tags in self.m.tagged_children(node.id)]
         return web.json_response({"path": path, "rows": rows})
 
     async def file(self, request):
@@ -468,6 +471,8 @@ class Server:
                                    "importing": c.chat in on, "folder": c.chat in links} for c in await self.e.carrier.chats()])
 
     async def qr(self, request):
+        import segno
+
         if not self.e.qr:
             raise web.HTTPNotFound
         svg = io.BytesIO()
@@ -627,6 +632,8 @@ class Server:
 
     async def act_phone_pair(self, name="Phone"):
         """A new key and the QR code that carries it. Shown once."""
+        import segno
+
         await self.phone.tend()
         if self.phone.error:
             raise ValueError(self.phone.error)

@@ -153,3 +153,37 @@ async def test_a_window_on_one_folder(boat):
     await e.receive("/other.txt", stream(b"1"), 1)
     with pytest.raises(OSError):
         await asyncio.to_thread(w.getattr, "/other.txt")
+
+
+async def test_fresh_pack_checked_once_and_only_for_this_batch(boat, monkeypatch):
+    import asyncio
+
+    e = await boat()
+    files = [(f"/{i}.txt", bytes([i]), 1, 1e9) for i in range(20)]
+    calls, exists = [], e.carrier.exists
+
+    async def check(chat, ids):
+        calls.append((chat, ids))
+        await asyncio.sleep(0)
+        return await exists(chat, ids)
+
+    monkeypatch.setattr(e.carrier, "exists", check)
+    async with e.together(files):
+        await asyncio.gather(*(e.receive(p, stream(data), size) for p, data, size, _ in files))
+    assert len(calls) == 1
+    await e.receive("/later", stream(bytes([1])), 1)
+    assert len(calls) == 2
+
+
+async def test_missing_pack_cannot_be_committed(boat, monkeypatch):
+    e = await boat()
+    files = [(f"/{i}", bytes([i]), 1, 1e9) for i in range(5)]
+
+    async def gone(chat, ids):
+        return set()
+
+    monkeypatch.setattr(e.carrier, "exists", gone)
+    with pytest.raises(OSError):
+        async with e.together(files):
+            await e.receive("/0", stream(bytes([0])), 1)
+    assert not e.manifest.files()

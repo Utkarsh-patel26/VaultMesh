@@ -49,12 +49,18 @@ class Offline:
         rest = [i for i in self.pins() if i != node.id]
         self.m.set_local("offline", [*rest, node.id] if on else rest)
 
-    def state(self, node: Node, manifest: Manifest) -> str:
-        """"" when not chosen, "waiting" until every byte is here, then "here"."""
-        pins, up = set(self.pins()), node
+    @staticmethod
+    def chosen(node: Node, manifest: Manifest, pins: set[str]) -> bool:
+        up = node
         while pins and up and up.id not in pins and up.id != "root":
             up = manifest.by_id(up.parent)
-        if not pins or up is None or up.id not in pins:
+        return up is not None and up.id in pins
+
+    def state(self, node: Node, manifest: Manifest, chosen: bool | None = None) -> str:
+        """Empty when not chosen, waiting until every byte is here, then here."""
+        if chosen is None:
+            chosen = self.chosen(node, manifest, set(self.pins()))
+        if not chosen:
             return ""
         return "here" if all(_name(p) in self._ready for f in manifest.subtree(node) for p in f.parts) else "waiting"
 

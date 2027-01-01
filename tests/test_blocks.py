@@ -232,3 +232,54 @@ def test_a_film_does_not_push_small_files_out_of_memory(tmp_path, monkeypatch):
     cache.forget()
     assert cache.get(("h", 1, 0)) is None and not cache._mem and cache._held == {False: 0, True: 0}
     assert not (tmp_path / "c").exists()  # nothing on the disk unless the owner allows it
+
+
+async def test_read_starts_requested_blocks_together_but_header_is_cheap(boat, monkeypatch):
+    e = await boat()
+    data = R.randbytes(cargo.BLOCK * 4)
+    await put(e, "/fast.mp4", data)
+    e.cache.clear()
+    active = peak = calls = 0
+    block = e.carrier.block
+
+    async def slow(*args):
+        nonlocal active, peak, calls
+        calls += 1
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        return await block(*args)
+
+    monkeypatch.setattr(e.carrier, "block", slow)
+    assert await read(e, "/fast.mp4", 0, 30) == data[:30]
+    assert calls == 1
+    e.cache.clear()
+    assert await read(e, "/fast.mp4") == data
+    assert peak == 4
+
+
+async def test_stopping_an_upload_while_its_blocks_are_being_cut(monkeypatch):
+    """The scan runs on another thread and still holds the bytes at that moment."""
+    import threading
+
+    import numpy as np
+
+    scanning, go = threading.Event(), threading.Event()
+
+    def slow(view):
+        held = np.frombuffer(view, np.uint8)
+        scanning.set()
+        go.wait(5)
+        return [] if len(held) else []
+    monkeypatch.setattr(chunks, "_cuts", slow)
+
+    async def work():
+        async for _ in chunks.cut(stream(R.randbytes(1 << 20)), False):
+            pass
+    t = asyncio.create_task(work())
+    await asyncio.to_thread(scanning.wait, 5)
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    go.set()

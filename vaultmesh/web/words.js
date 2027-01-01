@@ -4,7 +4,7 @@ let exact = null, shapes = [];
 const seen = new Map(), names = new Set();
 
 /** Names of files are never translated, even one called "Settings". */
-export const mine = (...list) => { for (const x of list) if (x) names.add(x); };
+export const mine = (...list) => { if (exact) for (const x of list) if (x) names.add(x); };
 
 export async function speak(language) {
   if (!language) return;

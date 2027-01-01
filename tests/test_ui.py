@@ -725,3 +725,28 @@ async def test_quick_typing_in_search(page):
     assert not await page.locator("#palette li >> text=mine.txt").count()
     await page.keyboard.press("Enter")
     await page.wait_for_selector(".item.on >> text=march.pdf")
+
+
+async def test_large_folder_scroll_and_select(page):
+    m = page.engine.manifest
+    with m._tx():
+        m.mkdir("/Many")
+        for i in range(2000):
+            m.put(f"/Many/item-{i:04d}.txt", 0, [])
+    await page.dblclick(".item >> text=Many")
+    await page.wait_for_selector(".item >> text=item-0000.txt")
+    assert await page.locator(".item").count() < 100
+    await page.keyboard.press("End")
+    await page.wait_for_selector(".item.on >> text=item-1999.txt")
+    await page.keyboard.press("ArrowUp")
+    await page.wait_for_selector(".item.on >> text=item-1998.txt")
+    await shot(page, "large-folder")
+    await page.keyboard.press("Home")
+    await page.wait_for_selector(".item.on >> text=item-0000.txt")
+    await page.locator(".list").evaluate("el => el.scrollTop = 34000")
+    await page.click(".item >> text=item-1001.txt")
+    await page.wait_for_selector(".item.on >> text=item-1001.txt")
+    await page.keyboard.press("Control+a")
+    count = await page.evaluate("(2000).toLocaleString()")
+    await page.wait_for_selector(f"text={count} items")
+    assert await page.locator(".item").count() < 100

@@ -238,3 +238,20 @@ async def test_a_leftover_that_fails_again_is_reported_and_stays(boat, monkeypat
     await e.outbox.tend()
     await sent(Files(e, asyncio.get_running_loop()))
     assert await read(e, "/a.txt") == b"precious" and not e.outbox.waiting()
+
+
+async def test_shared_messages_that_are_refused_do_not_strand_the_files(files, monkeypatch):
+    """Changes may be put on hold between accepting files and packing them."""
+    from contextlib import asynccontextmanager
+
+    from vaultmesh.guard import Frozen
+
+    @asynccontextmanager
+    async def refused(batch):
+        raise Frozen("on hold")
+        yield
+    monkeypatch.setattr(files.e, "together", refused)
+    await asyncio.to_thread(save, files, "/a.txt", b"precious")
+    async with asyncio.timeout(4):
+        await sent(files)
+    assert await read(files.e, "/a.txt") == b"precious"

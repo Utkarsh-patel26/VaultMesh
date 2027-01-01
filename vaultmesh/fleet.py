@@ -14,9 +14,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
 
-import numpy as np
-
-from . import erasure, providers, sealing
+from . import providers, sealing
 from .carrier import SNAPSHOT, Gone
 from .manifest import Node, ref, upload_id
 from .offline import _blocks
@@ -272,6 +270,10 @@ class Fleet:
         chosen = sorted(have)[:k]
 
         def solve() -> dict[int, bytes]:
+            import numpy as np
+
+            from . import erasure
+
             decode = erasure._inverse(erasure._matrix(k, m, size)[chosen])
             pieces = [np.frombuffer(have[i], np.uint8) for i in chosen]
             return {i: have.get(i) or erasure._combine(decode[i], pieces) for i in want}
@@ -379,6 +381,10 @@ class Fleet:
 
     async def _cut(self, place: tuple[str, int], blocks: int, to: list[str], parity: int, size: int, t=None) -> dict:
         """Store a message as pieces, one in each storage, of which `parity` may be lost."""
+        import numpy as np
+
+        from . import erasure
+
         k, n = len(to) - parity, len(to)
         unit = BLOCK if size > k * BLOCK else -(-size // k)
         queues = [asyncio.Queue(2) for _ in to]

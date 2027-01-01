@@ -4,7 +4,7 @@ import asyncio
 import copy
 import random
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 from telethon import TelegramClient, errors, functions, types, utils
 from telethon.network import MTProtoSender
@@ -64,15 +64,18 @@ def describe(msg, only_files: bool) -> Media | None:
 
 
 class TelegramCarrier:
-    def __init__(self, api_id: int, api_hash: str, session: str | None = None, on_wait=lambda seconds: None):
+    def __init__(self, api_id: int, api_hash: str, session: str | None = None, on_wait=lambda seconds: None,
+                 on_block=lambda key, data: None):
         self.client = TelegramClient(
             StringSession(session), api_id, api_hash, device_model="VaultMesh", app_version=__version__,
             system_version="Desktop", connection_retries=2, retry_delay=2, auto_reconnect=True,
             flood_sleep_threshold=0)
         self.on_wait = on_wait
+        self.on_block = on_block
         self._blocked_until = 0.0
         self._peers: dict[str, object] = {}
         self._media: OrderedDict[tuple[str, int], tuple[object, float]] = OrderedDict()
+        self._locating: dict[tuple[str, int], asyncio.Task] = {}
         self._downloads = asyncio.Semaphore(PARALLEL_DOWNLOADS)
         self._phone: tuple[str, str] | None = None
         self._lanes: list[MTProtoSender | None] = [None] * LANES
@@ -213,6 +216,8 @@ class TelegramCarrier:
     async def close(self) -> None:
         if self._lane_timer:
             self._lane_timer.cancel()
+        for task in self._locating.values():
+            task.cancel()
         await self._close_lanes()
         await self.client.disconnect()
 
@@ -327,7 +332,7 @@ class TelegramCarrier:
         peer = await self._peer(chat)
         file_id = random.getrandbits(63)
         blocks = reblock(chunks, BLOCK)
-        ready: list[tuple[bytes, bool]] = []
+        ready = deque()
         if size is None:  # small and big files use different calls: look ahead until we know
             held = 0
             async for b in blocks:
@@ -347,7 +352,10 @@ class TelegramCarrier:
             request = (functions.upload.SaveBigFilePartRequest(file_id, i, total, data) if big
                        else functions.upload.SaveFilePartRequest(file_id, i, data))
             began = time.monotonic()
-            await self._call(lambda: self._send_piece(i, request), tries=8)
+            if total == 1:
+                await self._call(lambda: self.client(request), tries=8)
+            else:
+                await self._call(lambda: self._send_piece(i, request), tries=8)
             self._pace(time.monotonic() - began)
             sent += len(data)
             if progress:
@@ -361,16 +369,21 @@ class TelegramCarrier:
                     t.result()
 
         async def every():
-            for b in ready:
-                yield b
+            while ready:
+                yield ready.popleft()
             async for b in blocks:
                 yield b
 
+        first = last_block = None
         self._uploading += 1
         if self._lane_timer:
             self._lane_timer.cancel()
         try:
             async for data, last in every():
+                if count == 0:
+                    first = data
+                if last:
+                    last_block = data
                 received += len(data)
                 if last and total == -1:
                     await land(0)  # the piece that states the total goes last
@@ -392,6 +405,11 @@ class TelegramCarrier:
             peer, handle, caption=text[:1000], parse_mode=None, force_document=True, silent=True,
             attributes=[types.DocumentAttributeFilename(name)]))
         self._remember(chat, msg)
+        # Reopening a just-saved file should not download its header or index again.
+        if name != SNAPSHOT and first is not None:
+            self.on_block((chat, msg.id, 0), first)
+            if count > 1:
+                self.on_block((chat, msg.id, count - 1), last_block)
         return msg.id
 
     async def delete(self, chat, ids):
@@ -419,10 +437,7 @@ class TelegramCarrier:
         while len(self._media) > 5000:
             self._media.popitem(last=False)
 
-    async def _locate(self, chat: str, msg: int, fresh: bool):
-        hit = self._media.get((chat, msg))
-        if hit and not fresh and time.monotonic() - hit[1] < LOCATION_TTL:
-            return hit[0]
+    async def _lookup(self, chat: str, msg: int):
         peer = await self._peer(chat)
         m = await self._call(lambda: self.client.get_messages(peer, ids=msg))
         if m is None or not isinstance(m.media, types.MessageMediaDocument | types.MessageMediaPhoto):
@@ -430,9 +445,26 @@ class TelegramCarrier:
         self._remember(chat, m)
         return m.media
 
+    async def _locate(self, chat: str, msg: int):
+        key = chat, msg
+        hit = self._media.get(key)
+        if hit and time.monotonic() - hit[1] < LOCATION_TTL:
+            return hit[0]
+        if key not in self._locating:
+            def finished(task):
+                self._locating.pop(key, None)
+                if not task.cancelled():
+                    task.exception()
+            task = self._locating[key] = asyncio.create_task(self._lookup(chat, msg))
+            task.add_done_callback(finished)
+        return await asyncio.shield(self._locating[key])
+
     async def block(self, chat, msg, index):
-        async def once(fresh: bool) -> bytes:
-            media = await self._locate(chat, msg, fresh)
+        media = None
+
+        async def once() -> bytes:
+            nonlocal media
+            media = await self._locate(chat, msg)
             it = self.client.iter_download(media, offset=index * BLOCK, request_size=BLOCK, limit=1)
             try:
                 async for data in it:
@@ -443,13 +475,19 @@ class TelegramCarrier:
 
         async with self._downloads:
             try:
-                return await self._call(lambda: once(False))
+                return await self._call(once)
             except (errors.FileReferenceExpiredError, errors.FileReferenceInvalidError, errors.FilerefUpgradeNeededError):
-                return await self._call(lambda: once(True))
+                hit = self._media.get((chat, msg))
+                if hit and hit[0] is media:  # another block may already have refreshed it
+                    del self._media[chat, msg]
+                return await self._call(once)
 
     async def exists(self, chat, ids):
         peer = await self._peer(chat)
         got = await self._call(lambda: self.client.get_messages(peer, ids=ids))
+        for m in got:
+            if m and isinstance(m.media, types.MessageMediaDocument | types.MessageMediaPhoto):
+                self._remember(chat, m)
         return {m.id for m in got if m is not None and m.media is not None}
 
     async def media(self, chat, after, only_files=False):
@@ -470,9 +508,13 @@ class TelegramCarrier:
         """Snapshot messages newer than `after`. History first: Telegram's search index lags."""
         peer = await self._peer("hold")
         found: set[int] = set()
-        for how in ({"limit": 40}, {"limit": 20, "filter": types.InputMessagesFilterPinned()}):
-            for m in await self._call(lambda how=how: self.client.get_messages(peer, **how)):
-                if m.file and m.file.name == SNAPSHOT and m.id > after:
+        history, pinned = await asyncio.gather(
+            self._call(lambda: self.client.get_messages(peer, limit=40)),
+            self._call(lambda: self.client.get_messages(peer, limit=20, filter=types.InputMessagesFilterPinned())))
+        for messages in (history, pinned):
+            for m in messages:
+                if isinstance(getattr(m, "media", None), types.MessageMediaDocument | types.MessageMediaPhoto):
                     self._remember("hold", m)
+                if m.file and m.file.name == SNAPSHOT and m.id > after:
                     found.add(m.id)
         return sorted(found)

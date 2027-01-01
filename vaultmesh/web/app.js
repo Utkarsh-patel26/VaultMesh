@@ -232,13 +232,14 @@ async function fetchList(path, turn) {
   going = null;
   if (!data) return;  // the connection notice says why
   if (r.status === 404 && path !== "/") return open("/");
-  mine(...(data.rows || []).flatMap((x) => [x.name, x.path]), ...(data.path || path).split("/"));
+  for (const row of data.rows || []) mine(row.name, row.path);
+  mine(...(data.path || path).split("/"));
   if (!r.ok) return toast(data.error, true);
   const moved = path !== F.path || F.seen === null;
   const names = new Set(data.rows.map((x) => x.id));
   F.fresh = moved || F.query ? new Set() : new Set([...names].filter((x) => !F.seen.has(x)));
-  Object.assign(F, { rows: data.rows, seen: names, path: data.path || path });
-  F.sel = new Set([...F.sel].filter((p) => F.rows.some((x) => x.path === p)));
+  Object.assign(F, { rows: data.rows, turn, seen: names, path: data.path || path });
+  if (F.sel.size) F.sel = new Set(chosen().map((r) => r.path));
   F.at = Math.min(F.at, Math.max(0, F.rows.length - 1));
   draw();
 }
@@ -265,6 +266,7 @@ function choose(i, e = {}) {
   const only = chosen();
   F.preview = only.length === 1 ? only[0] : null;
   draw();
+  document.querySelector("#deck.files .list")?.reveal?.(i);
   document.querySelector(".item.at")?.scrollIntoView({ block: "nearest" });
 }
 
@@ -439,9 +441,46 @@ function plan() {
   return el;
 }
 
+/** In a large folder keep just the visible rows and a margin for scrolling. */
+function fileList(rows, render) {
+  const list = h("div.list", { onclick: (e) => {
+    if (e.target === list) { F.sel.clear(); F.preview = null; draw(); }
+  } });
+  if (rows.length <= 150) {
+    list.append(...rows.map(render));
+    return list;
+  }
+  const height = 34, margin = 12;
+  list.classList.add("windowed");
+  list.style.setProperty("--row-height", `${height}px`);
+  const before = h("div"), after = h("div");
+  let first = -1, end = -1;
+  const paintRows = () => {
+    const a = Math.max(0, Math.floor(list.scrollTop / height) - margin);
+    const b = Math.min(rows.length, Math.ceil((list.scrollTop + list.clientHeight) / height) + margin);
+    if (first === a && end === b) return;
+    first = a;
+    end = b;
+    before.style.height = `${a * height}px`;
+    after.style.height = `${(rows.length - b) * height}px`;
+    list.replaceChildren(before, ...rows.slice(a, b).map((r, i) => render(r, i + a)), after);
+  };
+  list.reveal = (i) => {
+    const top = i * height;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (top + height > list.scrollTop + list.clientHeight) list.scrollTop = top + height - list.clientHeight;
+    paintRows();
+  };
+  list.onscroll = paintRows;
+  new ResizeObserver(paintRows).observe(list);
+  paintRows();
+  return list;
+}
+
 function filesTile() {
-  return region("files", [F.path, F.query, F.rows, [...F.sel], F.at, F.clip, S.settings.privacy], () => {
+  return region("files", [F.path, F.query, F.turn, [...F.sel], F.at, F.clip, S.settings.privacy, S.settings.label], () => {
     const picked = chosen(), one = picked.length === 1;
+    const cut = new Set(F.clip?.mode === "move" ? F.clip.items.map((x) => x.path) : []);
     const segs = F.path.split("/").filter(Boolean);
     const crumbs = F.query ? [h("button.plain", { onclick: () => open(F.path) }, "All files"), h("i", "/"), h("button.plain", `Results for "${F.query}"`)]
       : [h("button.plain", { onclick: () => open("/") }, S.settings.label),
@@ -456,21 +495,20 @@ function filesTile() {
         const got = await ask({ title: "Keep this search", text: "It stays in Library, on every computer.", ok: "Keep it", fields: [{ label: "Name", value: F.query }] });
         if (got) await act("keep-search", { name: got[0], query: F.query }, "Kept in Library");
       }), tools)), plan(),
-      h("div.list", { onclick: (e) => { if (e.target.classList.contains("list")) { F.sel.clear(); F.preview = null; draw(); } } },
-        F.rows.map((r, i) => {
-          const el = h("div.item", { draggable: true, class: [F.sel.has(r.path) && "on", i === F.at && "at",
-            F.clip?.mode === "move" && F.clip.items.some((x) => x.path === r.path) && "cut"].filter(Boolean).join(" "),
-            onclick: (e) => choose(i, e), ondblclick: () => activate(r),
-            ondragstart: (e) => {
-              if (!F.sel.has(r.path)) F.sel = new Set([r.path]);
-              e.dataTransfer.setData("application/x-vaultmesh", JSON.stringify([...F.sel]));
-            } },
-            chip(r), h("span.name", r.name, F.query && h("small", parent(r.path))),
-            h("span.tag", [r.tags?.map((t) => `#${t}`).join(" "), r.channel && "channel", r.sealed && "sealed", r.borrowed && "from a chat", r.offline && (r.offline === "here" ? "offline" : "fetching")].filter(Boolean).join(", ")),
-            h("span", r.dir ? "" : size(r.size)), h("span", when(r.mtime)));
-          if (r.dir) dropZone(el, r.path);
-          return el;
-        })));
+      fileList(F.rows, (r, i) => {
+        const el = h("div.item", { draggable: true, class: [F.sel.has(r.path) && "on", i === F.at && "at",
+          cut.has(r.path) && "cut"].filter(Boolean).join(" "),
+          onclick: (e) => choose(i, e), ondblclick: () => activate(r),
+          ondragstart: (e) => {
+            if (!F.sel.has(r.path)) F.sel = new Set([r.path]);
+            e.dataTransfer.setData("application/x-vaultmesh", JSON.stringify([...F.sel]));
+          } },
+          chip(r), h("span.name", r.name, F.query && h("small", parent(r.path))),
+          h("span.tag", [r.tags?.map((t) => `#${t}`).join(" "), r.channel && "channel", r.sealed && "sealed", r.borrowed && "from a chat", r.offline && (r.offline === "here" ? "offline" : "fetching")].filter(Boolean).join(", ")),
+          h("span", r.dir ? "" : size(r.size)), h("span", when(r.mtime)));
+        if (r.dir) dropZone(el, r.path);
+        return el;
+      }));
     dropZone(tile, F.path);
     return tile;
   });
