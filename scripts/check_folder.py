@@ -92,12 +92,20 @@ def use(rt, tmp: Path, root: Path, mb: int) -> None:
     async def broken(*a, **k):
         raise OSError("pretend Telegram is down")
     rt.engine.carrier.put = broken
-    for size in (1000, 80 * MB):
-        (tmp / "precious.bin").write_bytes(b"p" * size)
-        p = sh('mv "$T/precious.bin" "$R/"', **env)
-        say(p.returncode != 0 and (tmp / "precious.bin").exists() and (tmp / "precious.bin").stat().st_size == size,
-            f"mv that fails says so and keeps the original, {size} bytes: {p.stderr.strip()[-90:]}")
+    (tmp / "precious.bin").write_bytes(b"p" * 80 * MB)
+    p = sh('mv "$T/precious.bin" "$R/"', **env)
+    say(p.returncode != 0 and (tmp / "precious.bin").exists() and (tmp / "precious.bin").stat().st_size == 80 * MB,
+        f"mv of a large file that fails says so and keeps the original: {p.stderr.strip()[-90:]}")
+    (tmp / "small.bin").write_bytes(b"s" * 1000)
+    p = sh('mv "$T/small.bin" "$R/"', **env)
+    say(p.returncode == 0 and (root / "small.bin").read_bytes() == b"s" * 1000 and rt.engine.outbox.waiting()
+        and rt.engine.manifest.find("/small.bin") is None, "a small file stays on the drive and waits while Telegram is down")
     rt.engine.carrier.put = put
+    end = time.monotonic() + 40
+    while rt.engine.outbox.waiting() and time.monotonic() < end:
+        time.sleep(0.2)
+    rt.engine.cache.clear()
+    say(rt.engine.manifest.find("/small.bin") and (root / "small.bin").read_bytes() == b"s" * 1000, "and arrives when it is back")
     say(weight(rt.engine.config.cache_root) < 20 * MB, f"cache on disk {weight(rt.engine.config.cache_root) / MB:.1f} MB")
     st = os.stat(root)
     say(st.st_uid == os.getuid() and os.statvfs(root).f_bavail > 0, "the drive belongs to the user and has room")
