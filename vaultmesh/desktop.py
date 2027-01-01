@@ -67,9 +67,20 @@ def _qt_tray(rt: Runtime, show, quit_) -> None:
     tray.show()
 
 
+def _log(rt: Runtime, text: str, error: bool = False) -> None:
+    """The window can be quicker than the engine, whose log this is."""
+    def tell():
+        try:
+            rt.wait()
+        except BaseException:  # noqa: BLE001 - main() reports why it did not start
+            return
+        rt.loop.call_soon_threadsafe(rt.engine.log, text, error)
+    threading.Thread(target=tell, daemon=True).start()
+
+
 def _no_tray(rt: Runtime, why: str) -> None:
-    rt.loop.call_soon_threadsafe(rt.engine.log, f"No tray icon here ({why}). Closing the window keeps VaultMesh running. "
-                                 "Start it again to bring the window back, or quit from Settings.")
+    _log(rt, f"No tray icon here ({why}). Closing the window keeps VaultMesh running. "
+             "Start it again to bring the window back, or quit from Settings.")
 
 
 def _tray(rt: Runtime, window, show, quit_):
@@ -135,7 +146,7 @@ def run(rt: Runtime, hidden: bool) -> None:
         now = time.monotonic()
         crashes[:] = [t for t in crashes if now - t < 60] + [now]
         again = len(crashes) <= 3
-        rt.loop.call_soon_threadsafe(rt.engine.log, f"The window stopped working ({kind}). " + (
+        _log(rt, f"The window stopped working ({kind}). " + (
             "It was opened again; uploads that were running in it must be repeated." if again
             else "It keeps happening, so it stays closed. Quit from the tray icon and start VaultMesh again."), True)
         if again:
