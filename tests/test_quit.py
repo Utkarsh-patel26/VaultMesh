@@ -18,7 +18,7 @@ def test_quit_waits_for_the_program(tmp_path):
             assert time.monotonic() < end and p.poll() is None
             time.sleep(0.2)
         assert subprocess.run([*args, "quit"], timeout=60).returncode == 0
-        assert p.wait(1) == 0  # at once: it had ended before
+        assert p.wait(1 if sys.platform == "win32" else 15) == 0  # on Windows it had ended before: its files are free
     finally:
         p.kill()
     assert subprocess.run([*args, "quit"], timeout=60).returncode == 0  # nothing runs

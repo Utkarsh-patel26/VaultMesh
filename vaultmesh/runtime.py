@@ -79,8 +79,9 @@ class Runtime:
         return self.root / "running.json"
 
 
-def ended(pid: int, seconds: float) -> bool:
-    """Wait for a program to be gone altogether: only then are its files free."""
+def ended(root: Path, pid: int, seconds: float) -> bool:
+    """Wait for a program to be gone. Windows keeps its files locked until the very end. Elsewhere its note is enough, which goes
+    last, and a number can stay taken by a program that ended when whoever started it does not look."""
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
@@ -94,13 +95,11 @@ def ended(pid: int, seconds: float) -> bool:
         finally:
             kernel.CloseHandle(handle)
     end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
+    while (root / "running.json").exists():
+        if time.monotonic() > end:
+            return False
         time.sleep(0.25)
-    return False
+    return True
 
 
 def leave(root: Path, seconds: float = 60) -> bool:
@@ -109,7 +108,7 @@ def leave(root: Path, seconds: float = 60) -> bool:
         pid = json.loads((root / "running.json").read_text("utf-8"))["pid"]
     except (OSError, ValueError, KeyError):
         return not running(root, "autostart")  # nothing runs, or a version that does not tell its number
-    return not running(root, "quit") or ended(pid, seconds)
+    return not running(root, "quit") or ended(root, pid, seconds)
 
 
 def send(root: Path, source: Path, path: str) -> dict:
