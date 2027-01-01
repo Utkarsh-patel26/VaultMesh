@@ -4,14 +4,21 @@ Chats are short strings: "hold" (VaultMesh's main channel), "c123" (channel), "g
 "me" (Saved Messages). Carriers never see plaintext of sealed files and know nothing about folders.
 """
 
+import re
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
-MARK = "#stow"                     # ends the caption of every message VaultMesh sends
+# The short codes #stow, .stow and STOW are part of what is stored. Changing them would make existing files unrecognisable.
+MARK = "#stow"                      # ends the caption of every message VaultMesh sends
 HOLD_MARK = "#vaultmesh-hold"       # in the description of the main channel
 FOLDER_MARK = "#vaultmesh-folder"   # in the description of folder channels
 SNAPSHOT = "manifest.stow"
+
+
+def is_hold(about: str) -> bool:
+    """Whether this describes a main channel, whatever the app was called when it was made."""
+    return bool(re.search(r"#\w+-hold\b", about))
 
 
 class Gone(Exception):

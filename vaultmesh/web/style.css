@@ -113,7 +113,7 @@ kbd { font: inherit; font-size: 13px; border: 1px solid var(--rail); border-radi
 .crumbs button:last-child { font-weight: 600; }
 .crumbs i { color: var(--dim); font-style: normal; }
 
-/* the stowage plan */
+/* the storage map */
 .plan { position: relative; height: 172px; margin: 0 12px 10px; border-radius: 4px; background: var(--sea); overflow: hidden; flex: none; }
 .box {
   position: absolute; border: 1px solid var(--sea); border-radius: 2px; padding: 6px 9px; overflow: hidden; text-align: left;

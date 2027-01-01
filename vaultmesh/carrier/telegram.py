@@ -13,7 +13,7 @@ from telethon.tl.alltlobjects import LAYER
 
 from .. import __version__
 from ..sealing import BLOCK
-from . import FOLDER_MARK, HOLD_MARK, SNAPSHOT, Chat, Gone, Media, SignedOut, reblock
+from . import FOLDER_MARK, HOLD_MARK, SNAPSHOT, Chat, Gone, Media, SignedOut, is_hold, reblock
 
 SMALL = 10 * 1024 * 1024        # Telegram wants the "big file" calls above this
 LANES = 16                      # extra connections for uploading: one carries only about 2.5 MB/s, whatever the line can do
@@ -275,7 +275,7 @@ class TelegramCarrier:
                 if isinstance(d.entity, types.Channel) and d.entity.creator and d.entity.broadcast and not d.entity.username]
         for ch in sorted(mine, key=lambda c: c.title != "VaultMesh"):
             full = await self._call(lambda ch=ch: self.client(functions.channels.GetFullChannelRequest(ch)))
-            if HOLD_MARK in (full.full_chat.about or ""):
+            if is_hold(full.full_chat.about or ""):
                 break
         else:
             ch = await self._create("VaultMesh", HOLD_MARK)

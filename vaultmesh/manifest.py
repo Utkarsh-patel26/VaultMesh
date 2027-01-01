@@ -561,7 +561,7 @@ class Manifest:
         """Make the tree look as it did in an earlier export. What came later goes to the trash, replaced contents become
         versions, and everything counts as a new change, so other computers follow. A file whose bytes were deleted
         since is left as it is now and reported. `alive` are messages that still exist although nothing here uses them."""
-        if data.get("format") != "vaultmesh-manifest" or data.get("v") not in (1, 2):
+        if not str(data.get("format")).endswith("-manifest") or data.get("v") not in (1, 2):
             raise ValueError("This copy was written by an incompatible version.")
         then = {n.id: n for n in map(self._node, data["nodes"]) if not n.dead}
         used, missing = self.live_refs() | alive, []
@@ -632,7 +632,7 @@ class Manifest:
 
     def merge(self, other: dict) -> tuple[bool, bool]:
         """Fold in another computer's snapshot. Returns (we changed, they are missing something)."""
-        if other.get("format") != "vaultmesh-manifest" or other.get("v") not in (1, 2):
+        if not str(other.get("format")).endswith("-manifest") or other.get("v") not in (1, 2):
             raise ValueError("This snapshot was written by an incompatible version.")
         changed = behind = False
         outvoted: list[Node] = []

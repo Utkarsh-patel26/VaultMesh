@@ -53,7 +53,7 @@ async def test_server_writes_the_log(boat):
             await c.post(base + "/api/do/vault-unlock", json={"passphrase": "no"})
             async with c.get(base + "/api/audit") as r:
                 rows = (await r.json())["rows"]
-        async with aiohttp.ClientSession(headers={"Authorization": "Bearer stow_wrong"}) as c:
+        async with aiohttp.ClientSession(headers={"Authorization": "Bearer vm_wrong"}) as c:
             await c.get(base + "/api/list")
         assert [(r["action"], r["outcome"]) for r in rows] == [("vault_unlock", "refused"), ("delete", "ok")]
         assert e.notices.rows()[0] | {"at": 0} == {"at": 0, "action": "key", "outcome": "refused"}

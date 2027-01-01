@@ -29,8 +29,7 @@ def test_folder_build():
     assert not out.is_relative_to(ROOT)
     out.mkdir(parents=True, exist_ok=False)
     stage = out / "src"
-    core = ROOT / ".claude/worktrees/core/vaultmesh"
-    source = core if core.is_dir() else ROOT / "vaultmesh"
+    source = ROOT / "vaultmesh"
     for path in [*source.glob("*.py"), *(source / "carrier").glob("*.py"), *(source / "web").glob("*")]:
         if path.is_file() and path.suffix in {".py", ".html", ".js", ".css", ".png", ".svg"}:
             target = stage / "vaultmesh" / path.relative_to(source)
@@ -42,7 +41,7 @@ def test_folder_build():
                     "--distpath", str(out / "dist"), "--workpath", str(out / "work"),
                     str(PACK / "VaultMesh.spec")], check=True, cwd=out, env=env, timeout=480)
     app = out / "dist/VaultMesh"
-    exe = app / ("VaultMesh.exe" if sys.platform == "win32" else "VaultMesh")
+    exe = app / ("vaultmesh-cli.exe" if sys.platform == "win32" else "VaultMesh")
     assert (app / "_internal/vaultmesh/web/index.html").is_file()
     assert (app / "_internal/vaultmesh/web/languages/hi.json").is_file()
     for folder in [out / "ordinary", app / "data"]:

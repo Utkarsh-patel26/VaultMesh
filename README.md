@@ -16,7 +16,6 @@ account. You open, copy, rename and delete files as on any other drive. They tak
 
 ## Good to know first
 
-- **The app is still called "VaultMesh" on screen** and in its commands. VaultMesh is the project's new name. They are the same program.
 - **Speed depends on your internet.** Copying to the drive is an upload, and copying from it is a download.
 - **You need internet** to open files, except those you marked *Keep offline*.
 - **Encryption is your choice.** Files are private to your Telegram account. Turn on the *vault* in Settings if Telegram itself must not

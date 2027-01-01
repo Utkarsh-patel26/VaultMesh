@@ -17,8 +17,8 @@ D:/builds/env/Scripts/python scripts/package.py . --inno "C:/path/to/ISCC.exe"
 ```
 
 The Windows one installs for the current user, without an administrator. Installing over an older version and uninstalling first end the running
-app (`VaultMesh quit`). Uninstalling keeps the settings and everything on Telegram. `VaultMesh.exe` is for the command line; `VaultMesh.exe` is the same
-without a console. None of the files is signed, so Windows and macOS warn at the first start. Everything is under the GPL, version 3, as is PyQt6 in the
+app (`VaultMesh quit`). Uninstalling keeps the settings and everything on Telegram. `VaultMesh.exe` opens the window; `vaultmesh-cli.exe` is the same
+program for typed commands. None of the files is signed, so Windows and macOS warn at the first start. Everything is under the GPL, version 3, as is PyQt6 in the
 Linux package: publish the source code of exactly the version you give away.
 
 # Portable folder build

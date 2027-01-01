@@ -23,7 +23,7 @@ def human(n: float) -> str:
 
 
 def parse(argv=None):
-    p = argparse.ArgumentParser("vaultmesh", description="A drive kept aboard your own Telegram account.")
+    p = argparse.ArgumentParser("vaultmesh", description="A drive kept in your own Telegram account.")
     p.add_argument("--version", action="version", version=__version__)
     p.add_argument("--data", type=Path, help="data folder (default: %(default)s)", default=config.home())
     p.add_argument("--demo", action="store_true", help="no account needed: keeps everything in a local folder")

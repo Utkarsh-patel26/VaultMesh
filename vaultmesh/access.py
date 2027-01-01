@@ -10,7 +10,7 @@ WRITE = {"mkdir", "move", "copy", "delete", "restore", "revert", "sync", "backup
 
 
 def make(name: str, write: bool) -> tuple[str, dict]:
-    key = "stow_" + secrets.token_urlsafe(32)
+    key = "vm_" + secrets.token_urlsafe(32)
     return key, {"id": secrets.token_hex(4), "name": name.strip()[:60] or "Program", "write": bool(write), "at": time.time(),
                  "hash": hashlib.sha256(key.encode()).hexdigest()}
 

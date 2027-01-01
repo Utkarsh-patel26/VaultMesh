@@ -1,4 +1,4 @@
-"""Collect interface copy without running JS. Run from a checkout with the core worktree."""
+"""Collect interface copy without running JS."""
 
 import ast
 import json
@@ -8,7 +8,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "vaultmesh/web"
-CORE = ROOT / ".claude/worktrees/core/vaultmesh/web"
 LANG = WEB / "languages"
 
 
@@ -57,7 +56,7 @@ def collect(folder=None):
 
     parser = Parser(Language(tree_sitter_javascript.language()))
     result = {}
-    folder = folder or (CORE if CORE.is_dir() else WEB)
+    folder = folder or WEB
     for path in sorted(folder.glob("*.js")):
         root = parser.parse(path.read_bytes()).root_node
         if root.has_error:

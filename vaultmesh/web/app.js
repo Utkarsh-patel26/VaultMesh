@@ -524,7 +524,7 @@ function previewTile() {
   const r = F.preview;
   return region("preview", [r && [r.id, r.path, r.size, r.mtime, r.offline, r.tags, guardOf(S, r.path)], !r && [S.stats, S.user?.name]], () => {
     if (!r) {
-      return h("section.tile", { "aria-label": "Overview" }, h("div.pad", h("h2", "Aboard"),
+      return h("section.tile", { "aria-label": "Overview" }, h("div.pad", h("h2", "In this drive"),
         h("p", `${count(S.stats.files, "file")} in ${count(S.stats.folders, "folder")}, ${size(S.stats.bytes)} in total.`),
         h("p.dim", "Select a file to look at it here. Press ? for every shortcut.")));
     }

@@ -1,7 +1,7 @@
 [project]
 name = "vaultmesh"
-version = "0.1.0"
-description = "A drive letter, a file browser and an encrypted vault, stowed aboard your own Telegram account."
+version = "0.2.0"
+description = "A drive letter, a file browser and an encrypted vault, kept in your own Telegram account."
 readme = "README.md"
 requires-python = ">=3.12"
 authors = [{ name = "Utkarsh Patel" }]

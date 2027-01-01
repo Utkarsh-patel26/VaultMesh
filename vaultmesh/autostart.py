@@ -30,7 +30,7 @@ foreach ($folder in $folders) {
 def command() -> list[str]:
     exe = Path(sys.executable)
     if getattr(sys, "frozen", False):
-        quiet = exe.with_name("VaultMesh.exe")  # the same program without a console
+        quiet = exe.with_name("VaultMesh.exe")  # not the one for the command line
         return [str(quiet if quiet.exists() else exe), "--hidden"]
     quiet = exe.with_name("pythonw.exe")
     return [str(quiet if quiet.exists() else exe), "-m", "vaultmesh", "--hidden"]

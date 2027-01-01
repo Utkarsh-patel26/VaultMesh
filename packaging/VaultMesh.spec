@@ -26,10 +26,9 @@ if sys.platform.startswith("linux"):  # the system's own libraries fit only this
     analysis.binaries = [b for b in analysis.binaries if not str(b[1]).startswith(("/usr/lib", "/lib", "/usr/share"))]
 pyz = PYZ(analysis.pure)
 icon = str(web / "icon.ico") if os.name == "nt" else None
-exe = EXE(pyz, analysis.scripts, [], exclude_binaries=True, name="VaultMesh", console=True, hide_console="hide-early" if os.name == "nt" else None, upx=False, icon=icon)
-programs = [exe]
-if os.name == "nt":  # the same without a console, for the icons and for starting at sign-in: no black window flashes up
-    programs.append(EXE(pyz, analysis.scripts, [], exclude_binaries=True, name="VaultMesh", console=False, upx=False, icon=icon))
+programs = [EXE(pyz, analysis.scripts, [], exclude_binaries=True, name="VaultMesh", console=os.name != "nt", upx=False, icon=icon)]
+if os.name == "nt":  # the same with a console, for typed commands. The other one never makes a black window flash up
+    programs.append(EXE(pyz, analysis.scripts, [], exclude_binaries=True, name="vaultmesh-cli", console=True, upx=False, icon=icon))
 bundle = COLLECT(*programs, analysis.binaries, analysis.datas, name="VaultMesh", upx=False)
 if sys.platform == "darwin":
     app = BUNDLE(bundle, name="VaultMesh.app", bundle_identifier="app.vaultmesh", info_plist={"LSUIElement": False, "NSHighResolutionCapable": True})

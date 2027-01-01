@@ -26,7 +26,7 @@ Press the number to switch.
 | 7 | Safety | Folder backup, how long things stay, earlier file lists, lost files, vault lock, devices, access log |
 | 8 | Library | Photos, tags, saved searches, playlists, looking inside files |
 
-In Files, the coloured blocks are the **stowage plan**: every item in the folder, bigger for bigger files,
+In Files, the coloured blocks are the **storage map**: every item in the folder, bigger for bigger files,
 coloured by kind. Click to select, double-click to open.
 
 ### Shortcuts
