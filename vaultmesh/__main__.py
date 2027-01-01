@@ -11,9 +11,7 @@ import time
 import webbrowser
 from pathlib import Path
 
-import segno
-
-from . import __version__, config, tools
+from . import __version__, config
 
 
 def human(n: float) -> str:
@@ -50,6 +48,8 @@ def parse(argv=None):
 
 async def login(e) -> int:
     """QR code or phone number, without a window."""
+    import segno
+
     async def line(text: str, hidden: bool = False) -> str:
         return (await asyncio.to_thread(getpass.getpass if hidden else input, text)).strip()
 
@@ -156,6 +156,7 @@ def main(argv=None) -> int:
     if args.demo and args.data == config.home():
         args.data = args.data.with_name(args.data.name + "-demo")
     if args.command == "setup":
+        from . import tools
         print(asyncio.run(tools.fetch_rclone(args.data, print)))
         if not tools.winfsp_installed():
             print(tools.fuse_help() or "WinFsp is still needed for the drive letter: winget install WinFsp.WinFsp")
@@ -186,9 +187,13 @@ def main(argv=None) -> int:
     rt = Runtime(args.data, args.demo, args.port)
     if sys.platform != "win32":
         leave_when_told(rt)
-    rt.start()
+    plain = args.command == "serve" or args.browser or not desktop.available()
+    if not plain:
+        desktop.load()
+    rt.begin()
     try:
-        if args.command == "serve" or args.browser or not desktop.available():
+        if plain:
+            rt.wait()
             print(rt.server.url, flush=True)
             done = threading.Event()
             def quit_():
@@ -204,7 +209,8 @@ def main(argv=None) -> int:
             except KeyboardInterrupt:
                 pass
         else:
-            desktop.run(rt, args.hidden or rt.engine.config["start_hidden"])
+            desktop.run(rt, args.hidden or config.peek(args.data, "start_hidden"))
+            rt.wait()  # tells why, if it could not start
     finally:
         rt.stop()
     rt.engine.updates.leave(rt.asked, [a for a in given if a != "--hidden"])

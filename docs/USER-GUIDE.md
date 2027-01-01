@@ -109,10 +109,15 @@ name shown in Explorer. If the letter is taken, another one is used that time.
 Copy and paste between it and any other folder. Files appear whole and at their full size, however many pieces
 Telegram holds. Explorer shows a size of 1 PB because Telegram states no limit.
 
-**Send straight to Telegram** (default): files use no space on this computer, and the copy window shows the true
-upload speed. A copy is finished only when Telegram has all of it, so moving a file deletes the original only then. Files up
-to 64 MB can be edited in place; copy a larger one out, change it and copy it back. If a program saves a file while
-Telegram is out of reach, a copy is kept in the `unsent` folder and Health shows a warning. **Copy to disk first**: copies finish quickly and upload in the background, and
+**Send straight to Telegram** (default): files take no lasting space on this computer, and the copy window shows the true
+upload speed. A file above 4 MB is finished only when Telegram has all of it, so moving it deletes the original only then. Files up
+to 64 MB can be edited in place; copy a larger one out, change it and copy it back.
+
+Smaller files are finished at once: an encrypted copy waits on this computer until Telegram has the file, usually a few seconds, and is
+then removed. At most 64 MB wait this way. They stay visible on the drive, survive a crash or a restart, and are tried again for an hour while
+Telegram is out of reach. If one still cannot be sent, a copy is kept in the `unsent` folder and Health shows a warning.
+
+**Copy to disk first**: copies finish quickly and upload in the background, and
 programs such as Word can edit files in place, but files take up disk space until they are uploaded. Keep originals
 until Transfers is empty. Queued uploads survive a restart.
 

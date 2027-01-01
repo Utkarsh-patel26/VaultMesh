@@ -23,6 +23,7 @@ from pathlib import Path
 from .cargo import Locked
 from .carrier import Gone
 from .manifest import ROOT, Exists, ManifestError, NoParent, NotFound, WrongKind, fold
+from .outbox import Left
 
 CAPACITY = 1 << 50       # what Explorer shows as the size of the drive
 IN_MEMORY = 64 << 20     # files up to this size can be edited in place; larger ones can only be written front to back
@@ -70,6 +71,8 @@ class Draft:
         self.streamed = False         # the bytes were passed on and are no longer here
         self.saving = False
         self.ahead = False            # sent while it arrives, but also still in memory
+        self.posted = None            # waiting in the outbox; it is safe there, and still readable here
+        self.prior = None             # an older version in there, until this one is saved
         self.changed_back = False     # something already sent was changed, so all of it is sent at the end
 
     @property
@@ -80,6 +83,7 @@ class Draft:
 
     def write(self, data: bytes, at: int) -> int:
         with self.lock:
+            self._reopen()
             if self.gone or self.lost:
                 raise fail(errno.EIO)
             self._load()
@@ -134,6 +138,7 @@ class Draft:
         self.buf = bytearray()
 
     def _send(self, total: int | None) -> None:
+        self._overtake()
         self.queue = asyncio.Queue(8)
         self.upload = self.files.start(self.files.e.receive(self.path, self._source(), total, self.mtime))
         for i in range(0, len(self.buf), 1 << 20):
@@ -175,6 +180,7 @@ class Draft:
         with self.lock:
             if size == self.size:
                 return
+            self._reopen()
             if self.streamed:
                 raise fail(errno.EACCES)
             if size == 0:
@@ -210,9 +216,9 @@ class Draft:
         return out
 
     def save(self) -> None:
-        """Returns once the carrier has the file."""
+        """Returns once the file is safe: with the carrier, or for a small one in the outbox."""
         with self.lock:
-            if self.gone or not self.dirty:
+            if self.gone or not self.dirty or self.posted:
                 return
             if self.streamed:
                 if self.front != self.size:
@@ -229,6 +235,10 @@ class Draft:
             else:
                 self._recall()
                 data = bytes(self._whole())
+                if self.files.e.outbox.fits(len(data)):
+                    return self._post(data)
+
+                self._overtake()
 
                 async def once():
                     for i in range(0, len(data), 1 << 20):
@@ -240,8 +250,30 @@ class Draft:
                 finally:
                     self.saving = False
             self.dirty = False
+            self._overtaken()
             if self.mtime and abs(self.node.mtime - self.mtime) > 0.001:  # the date came after the upload had begun
                 self.node = self.files.call(self.files.m.touch, self.path, self.mtime)
+
+    def _post(self, data: bytes) -> None:
+        out = self.files.e.outbox
+        item = self.files.wait(out.accept(self.path, data, self.mtime, self.prior))
+        self.posted, self.prior = item, None
+        self.files.loop.call_soon_threadsafe(item.done.add_done_callback, lambda _: self.files.settle(self, item))
+
+    def _reopen(self) -> None:
+        """It changes again. What was posted stays on its way until the next version takes its place."""
+        if self.posted:
+            self.prior, self.posted = self.posted, None
+
+    def _overtake(self) -> None:
+        """This version does not go through the outbox, so an older one in there must not arrive after it."""
+        if self.prior:
+            self.files.wait(self.files.e.outbox.withdraw(self.prior, keep=True))
+
+    def _overtaken(self) -> None:
+        if self.prior:
+            self.prior.spot.unlink(missing_ok=True)
+            self.prior = None
 
     def abandon(self) -> None:
         if self.upload:
@@ -303,6 +335,7 @@ class Files:
         self.copies_out = CopiesOut()
         self.aside: dict[str, object] = {}       # deleted files that are still open, by the name libfuse gave them
         self._numbers = itertools.count(1)
+        self._seen: tuple[int, dict] = (-1, {})  # version of the list, and what Windows asks about all the time
         self._lock = threading.RLock()
         self._warm: set[asyncio.Task] = set()
         self.session = None
@@ -356,6 +389,31 @@ class Files:
         return {"f_bsize": unit, "f_frsize": unit, "f_blocks": CAPACITY // unit, "f_bfree": free, "f_bavail": free,
                 "f_namemax": 255}
 
+    def settle(self, draft: Draft, item) -> None:
+        """The outbox is done with a file. Called on the loop, but the draft's lock may be held by someone waiting for the loop."""
+        def work():
+            with draft.lock:
+                if draft.posted is not item:  # changed, renamed or deleted since
+                    return
+                why = asyncio.CancelledError() if item.done.cancelled() else item.done.exception()
+                try:
+                    if why is None:
+                        draft.node = item.done.result()
+                        if draft.mtime and abs(draft.node.mtime - draft.mtime) > 0.001:  # the date came after the file
+                            draft.node = self.call(self.m.touch, draft.path, draft.mtime)
+                        draft.dirty = False
+                    else:
+                        draft.lost = True
+                        if not isinstance(why, Left) and not draft.gone:
+                            self._keep(draft, why)
+                            item.spot.unlink(missing_ok=True)
+                finally:
+                    draft.posted = None
+            with self._lock:
+                if self.drafts.get(fold(draft.path)) is draft and not draft.users:
+                    del self.drafts[fold(draft.path)]
+        threading.Thread(target=work, name="settle", daemon=True).start()
+
     def unsaved(self) -> list[Draft]:
         return [d for d in list(self.drafts.values()) if d.dirty and not d.lost and not d.gone]
 
@@ -374,15 +432,39 @@ class Files:
             raise fail(errno.ENOENT)
         if (d := self.drafts.get(fold(path))) and not d.gone and (d.dirty or d.node):
             return self._attributes(False, d.size, d.mtime or (d.node.mtime if d.node else time.time()))
-        n = self.aside.get(path) or self.call(self.m.find, path)
-        if n is None:
+        if n := self.aside.get(path):
+            return self._attributes(n.is_dir, n.size, n.mtime)
+        if (known := self._details(path)) is None:
             raise fail(errno.ENOENT)
-        return self._attributes(n.is_dir, n.size, n.mtime)
+        return self._attributes(*known)
+
+    def _details(self, path: str) -> tuple | None:
+        (version, seen), key = self._seen, fold(path)
+        if version == self.m.version and key in seen:
+            return seen[key]
+
+        def look():
+            n = self.m.find(path)
+            self._remember({key: n and (n.is_dir, n.size, n.mtime)})
+            return n and (n.is_dir, n.size, n.mtime)
+        return self.call(look)
+
+    def _remember(self, found: dict) -> None:
+        """Only on the engine's loop, where the list cannot change in between."""
+        version, seen = self._seen
+        if version != self.m.version or len(seen) > 50_000:
+            self._seen = self.m.version, found  # one assignment: a reader gets the old pair or the new one
+        else:
+            seen.update(found)
 
     def readdir(self, path, fh):
         if self.e.locked:
             return [".", ".."]
-        names = {fold(n.name): n.name for n in self.call(lambda: self.m.children(self.m.need(path).id))}
+        def look():
+            rows, under = self.m.children(self.m.need(path).id), fold(path.rstrip("/")) + "/"
+            self._remember({under + fold(n.name): (n.is_dir, n.size, n.mtime) for n in rows})
+            return rows
+        names = {fold(n.name): n.name for n in self.call(look)}
         for d in list(self.drafts.values()):
             head, _, name = d.path.rpartition("/")
             if fold(head or "/") == fold(path) and d.dirty and not d.gone:
@@ -411,6 +493,8 @@ class Files:
         if d:
             d.gone = True
             d.abandon()
+            for item in filter(None, (d.posted, d.prior)):
+                self.wait(self.e.outbox.withdraw(item))
             if self.call(self.m.find, path) is None:
                 return
         self.call(self._changing, self.m.remove, path)
@@ -427,13 +511,36 @@ class Files:
             self.unlink(old)  # into the trash under its own name
             self.aside[new] = node
             return
+        again = []  # not stored yet: they go out under the new name instead
+        for key, d in list(self.drafts.items()):
+            if (key == fold(old) or key.startswith(under)) and d.posted:
+                with d.lock:
+                    if (item := d.posted) is None:
+                        continue
+                    self.call(self._changing, self.m._place, new)
+                    d.posted = None
+                    if node := self.wait(self.e.outbox.withdraw(item, keep=True)):
+                        d.node, d.dirty = node, False
+                        item.spot.unlink(missing_ok=True)
+                    else:
+                        d.prior = item
+                        again.append(d)
+        if (there := self.drafts.get(fold(new))) and fold(new) != fold(old):  # what it replaces may be on its way as well
+            there.gone = True
+            for item in filter(None, (there.posted, there.prior)):
+                self.wait(self.e.outbox.withdraw(item))
         with self._lock:
-            self.call(self._changing, self.e.move, old, new)
-            for key, d in list(self.drafts.items()):
-                if key == fold(old) or key.startswith(under):
-                    del self.drafts[key]
-                    d.path = new + d.path[len(old):]
-                    self.drafts[fold(d.path)] = d
+            try:
+                if not again or self.call(self.m.find, old):
+                    self.call(self._changing, self.e.move, old, new)
+                for key, d in list(self.drafts.items()):
+                    if key == fold(old) or key.startswith(under):
+                        del self.drafts[key]
+                        d.path = new + d.path[len(old):]
+                        self.drafts[fold(d.path)] = d
+            finally:
+                for d in again:
+                    d.save()
 
     def utimens(self, path, times=None):
         mtime = times[1] / 1e9 if times else time.time()
@@ -570,7 +677,7 @@ class Files:
                 if not draft.gone:  # deleted while it was being stored: nobody wants it
                     self._keep(draft, e)
         with self._lock:
-            if self.drafts.get(fold(draft.path)) is draft and not draft.users:
+            if self.drafts.get(fold(draft.path)) is draft and not draft.users and not draft.posted:
                 del self.drafts[fold(draft.path)]
 
     def _keep(self, draft: Draft, why: BaseException) -> None:

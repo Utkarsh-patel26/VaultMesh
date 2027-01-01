@@ -55,9 +55,30 @@ class Account(LocalCarrier):
         type(self).valid = False
 
 
-@pytest.fixture
-async def start(tmp_path, monkeypatch):
-    Net = type("Net", (Account,), {"scanned": asyncio.Event()})
+class Gated(Account):
+    """Like the real carrier: while the saved session connects, calls wait."""
+    opening = None
+
+    async def gate(self):
+        if self.opening:
+            await asyncio.shield(self.opening)
+
+    async def block(self, *a):
+        await self.gate()
+        return await super().block(*a)
+
+    async def put(self, *a, **k):
+        await self.gate()
+        return await super().put(*a, **k)
+
+    async def snapshots(self, after):
+        await self.gate()
+        return await super().snapshots(after)
+
+
+@pytest.fixture(params=[Account, Gated])
+async def start(tmp_path, monkeypatch, request):
+    Net = type("Net", (request.param,), {"scanned": asyncio.Event()})
     monkeypatch.setattr(E.Engine, "_client", lambda self, session=None: Net(tmp_path / "net"))
     made = []
 
@@ -218,3 +239,43 @@ async def test_background_chores_publish_changes(start, monkeypatch):
     await e.receive("/f", stream(b"x"), 1)
     await until(lambda: not e.manifest.local("dirty"), 8)
     assert len(await e.carrier.snapshots(0)) == 1
+
+
+@pytest.mark.parametrize("start", [Gated], indirect=True)
+async def test_files_are_there_before_the_connection(start, monkeypatch):
+    e = await start()
+    await e.set_app_key(*KEY)
+    await e.begin_phone("+919876543210")
+    await e.enter_code("111")
+    await e.receive("/a", stream(b"abc"), 3)
+    await e.stop()
+    line = asyncio.Event()
+
+    async def connect(self):
+        await line.wait()
+    monkeypatch.setattr(start.net, "connect", connect)
+    sent = len(list(e.config.root.parent.rglob("*")))
+    e = await start()
+    await until(lambda: e.status == "ready")
+    assert e.manifest.need("/a").size == 3 and not e.state()["offline"]
+    reading = asyncio.create_task(read(e, "/a"))
+    writing = asyncio.create_task(e.receive("/b", stream(b"new"), 3))
+    await asyncio.sleep(0.2)
+    assert not reading.done() and not writing.done() and e.manifest.find("/b") is None and sent
+    line.set()
+    assert await reading == b"abc" and (await writing).size == 3
+    assert not e.offline and e._joining is None
+
+
+@pytest.mark.parametrize("start", [Gated], indirect=True)
+async def test_a_session_that_ended_closes_the_files_again(start):
+    e = await start()
+    await e.set_app_key(*KEY)
+    await e.begin_phone("+919876543210")
+    await e.enter_code("111")
+    await e.receive("/a", stream(b"abc"), 3)
+    await e.stop()
+    start.net.valid = False
+    e = await start()
+    await until(lambda: e.config["session"] is None and e.status == "signed-out")
+    assert e.config["session"] is None and e._joining is None and e.manifest.find("/a")

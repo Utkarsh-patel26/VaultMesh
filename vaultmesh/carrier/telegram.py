@@ -18,6 +18,8 @@ from . import FOLDER_MARK, HOLD_MARK, SNAPSHOT, Chat, Gone, Media, SignedOut, re
 SMALL = 10 * 1024 * 1024        # Telegram wants the "big file" calls above this
 LANES = 16                      # extra connections for uploading: one carries only about 2.5 MB/s, whatever the line can do
 PARALLEL_UPLOADS = LANES * 2    # more in flight on one connection makes it slower, not faster
+FIRST_UPLOADS = 8               # a slow line would otherwise queue 16 MB, and nothing else on the computer gets through
+BRISK, SLUGGISH = 1.5, 4.0      # seconds a piece takes: below, one more at once; above, one less
 LANE_IDLE = 60
 PARALLEL_DOWNLOADS = 8
 LEAST_WIDTH, WIDEN_EVERY = 2, 15   # after trouble, one more piece at once every so many seconds
@@ -77,7 +79,8 @@ class TelegramCarrier:
         self._lane_locks = [asyncio.Lock() for _ in range(LANES)]
         self._uploading = 0
         self._lane_timer: asyncio.TimerHandle | None = None
-        self.width, self._widen_at = PARALLEL_UPLOADS, 0.0
+        self.width, self._widen_at = FIRST_UPLOADS, 0.0
+        self.opening: asyncio.Future | None = None  # while the saved session connects, calls wait for it
         self._closing: asyncio.Task | None = None
 
     # ------------------------------------------------------------ calls that survive bad weather
@@ -89,14 +92,22 @@ class TelegramCarrier:
             self.width = max(LEAST_WIDTH, self.width // 2)
         self._widen_at = now + WIDEN_EVERY
 
-    def _widen(self) -> None:
-        if self.width < PARALLEL_UPLOADS and time.monotonic() >= self._widen_at:
-            self.width += 1
-            self._widen_at = time.monotonic() + WIDEN_EVERY
+    def _pace(self, took: float) -> None:
+        """Keep the line full, but not with more than it sends in a few seconds."""
+        if took > SLUGGISH:
+            self.width = max(LEAST_WIDTH, self.width - 1)
+        elif took < BRISK and self.width < PARALLEL_UPLOADS:
+            now = time.monotonic()
+            if now >= self._widen_at:
+                self.width += 1
+                if self._widen_at:  # Telegram asked to slow down lately
+                    self._widen_at = now + 1 if now < self._widen_at + 60 else 0.0
 
     async def _call(self, make, tries: int = 4):
         """Run make() again after flood waits and network hiccups."""
         waited, attempt = 0.0, 0
+        if self.opening:
+            await asyncio.shield(self.opening)
         while True:
             while (pause := self._blocked_until - time.monotonic()) > 0:
                 await asyncio.sleep(pause)
@@ -335,9 +346,10 @@ class TelegramCarrier:
             nonlocal sent
             request = (functions.upload.SaveBigFilePartRequest(file_id, i, total, data) if big
                        else functions.upload.SaveFilePartRequest(file_id, i, data))
+            began = time.monotonic()
             await self._call(lambda: self._send_piece(i, request), tries=8)
+            self._pace(time.monotonic() - began)
             sent += len(data)
-            self._widen()
             if progress:
                 progress(sent)
 

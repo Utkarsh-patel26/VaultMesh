@@ -7,9 +7,11 @@ import threading
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .engine import Engine
-from .server import Server
+if TYPE_CHECKING:
+    from .engine import Engine
+    from .server import Server
 
 
 class Runtime:
@@ -20,6 +22,7 @@ class Runtime:
         self._thread = threading.Thread(target=self._run, name="vaultmesh", daemon=True)
         self.engine: Engine | None = None
         self.server: Server | None = None
+        self._started = None
 
     def _run(self) -> None:
         asyncio.set_event_loop(self.loop)
@@ -28,11 +31,25 @@ class Runtime:
     def call(self, coro, timeout: float | None = None):
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
 
-    def start(self) -> None:
+    def begin(self) -> None:
+        """Start without waiting, so a window can open meanwhile."""
         self._thread.start()
-        self.call(self._start())
+        self._started = asyncio.run_coroutine_threadsafe(self._start(), self.loop)
+
+    def wait(self) -> None:
+        self._started.result()
+
+    def start(self) -> None:
+        self.begin()
+        self.wait()
+
+    @property
+    def up(self) -> bool:
+        return bool(self._started and self._started.done() and not self._started.exception())
 
     async def _start(self) -> None:
+        from .engine import Engine  # most of the time a start takes goes into loading these
+        from .server import Server
         self.engine = Engine(self.root, self.demo)
         self.server = Server(self.engine)
         await self.server.start(self.want_port or self.engine.config["api_port"])
@@ -41,11 +58,13 @@ class Runtime:
 
     async def _stop(self) -> None:
         await self.engine.stop()
-        await self.server.stop()
+        if self.server:
+            await self.server.stop()
 
     def stop(self) -> None:
         try:
-            self.call(self._stop(), 60)
+            if self.engine:
+                self.call(self._stop(), 60)
         finally:
             self._note().unlink(missing_ok=True)
             self.loop.call_soon_threadsafe(self.loop.stop)

@@ -176,25 +176,33 @@ def main() -> int:
             async def broken(*a, **k):
                 raise OSError("pretend Telegram is down")
             rt.engine.carrier.put = broken
-            for size in (1000, 80 * MB):
-                (tmp / "precious.bin").write_bytes(b"p" * size)
-                try:
-                    explorer(1, tmp / "precious.bin", root + "precious.bin")
-                    say(False, "a failed move reported success")
-                except OSError:
-                    say((tmp / "precious.bin").stat().st_size == size and rt.engine.manifest.find("/precious.bin") is None,
-                        f"a move that fails keeps the original, {size} bytes")
+            (tmp / "precious.bin").write_bytes(b"p" * 80 * MB)
+            try:
+                explorer(1, tmp / "precious.bin", root + "precious.bin")
+                say(False, "a failed move reported success")
+            except OSError:
+                say((tmp / "precious.bin").stat().st_size == 80 * MB and rt.engine.manifest.find("/precious.bin") is None,
+                    "a move of a large file that fails keeps the original")
+            (tmp / "small.bin").write_bytes(b"s" * 1000)
+            explorer(1, tmp / "small.bin", root + "small.bin")
             Path(root + "quiet.txt").write_text("not lost")
             time.sleep(1)
-            kept = list((rt.engine.config.root / "unsent").glob("*quiet.txt"))
-            say(kept and kept[0].read_text() == "not lost" and rt.engine.manifest.local("alerts"), "a file that could not be sent is kept and reported")
+            say(Path(root + "small.bin").read_bytes() == b"s" * 1000 and Path(root + "quiet.txt").read_text() == "not lost"
+                and rt.engine.outbox.waiting() >= 2 and rt.engine.manifest.find("/small.bin") is None,
+                "small files stay on the drive and wait while Telegram is down")
             rt.engine.carrier.put = put
+            end = time.monotonic() + 40
+            while rt.engine.outbox.waiting() and time.monotonic() < end:
+                time.sleep(0.2)
+            rt.engine.cache.clear()
+            say(rt.engine.manifest.find("/small.bin") and Path(root + "small.bin").read_bytes() == b"s" * 1000
+                and rt.engine.manifest.find("/quiet.txt"), "and arrive when it is back")
             explorer(3, root + "n2.txt", recycle=True)
             say(not os.path.exists(root + "n2.txt"), "delete with the Recycle Bin on")
             explorer(3, root + "folder")
             say(not os.path.exists(root + "folder"), "delete a folder")
             time.sleep(1)
-            say(sorted(os.listdir(root)) == ["many", "movie.bin", "n1.txt"], f"on the drive afterwards: {sorted(os.listdir(root))}")
+            say(sorted(os.listdir(root)) == ["many", "movie.bin", "n1.txt", "quiet.txt", "small.bin"], f"on the drive afterwards: {sorted(os.listdir(root))}")
             say(not rt.engine.drive.unsaved() and not rt.engine.drive._direct.files.drafts, "nothing is left waiting")
             say(weight(cache) < 20 * MB, f"cache left on disk: {weight(cache) / MB:.1f} MB")
         except Exception as e:  # noqa: BLE001

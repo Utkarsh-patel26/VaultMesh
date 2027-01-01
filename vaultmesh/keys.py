@@ -153,7 +153,7 @@ class Keys:
         self.e._changed()
 
     def lock(self, folder: str = "") -> None:
-        if self.e.resealing or any(t.state == "active" for t in self.e.transfers.values()):
+        if self.e.resealing or self.e.outbox.items or any(t.state == "active" for t in self.e.transfers.values()):
             raise ValueError("Files are still moving. Lock the folder when they are done.")
         for i in [folder] if folder else list(self.open):
             self.open.pop(i, None)

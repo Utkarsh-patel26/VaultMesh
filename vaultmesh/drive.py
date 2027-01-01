@@ -208,7 +208,8 @@ class Drive:
 
     def unsaved(self) -> int:
         """Files a program has written to the drive that Telegram does not have yet."""
-        return sum(len(m.files.unsaved()) for m in [self._direct, *self.extra.values()] if m)
+        names = {d.path for m in [self._direct] if m for d in m.files.unsaved()} | {i.path for i in self.e.outbox.items}
+        return len(names) + sum(not d.posted for m in self.extra.values() for d in m.files.unsaved())
 
     # ------------------------------------------------------------ further drives, each showing one folder
 

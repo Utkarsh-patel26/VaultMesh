@@ -113,11 +113,11 @@ def test_uploads_get_narrower_and_recover(monkeypatch):
     assert half == max(telegram.LEAST_WIDTH, telegram.PARALLEL_UPLOADS // 2)
     t._narrow()  # the other pieces of the same burst fail too
     assert t.width == half
-    t._widen()
+    t._pace(0.1)
     assert t.width == half
     for _ in range(50):
         now[0] += telegram.WIDEN_EVERY
-        t._widen()
+        t._pace(0.1)
     assert t.width == telegram.PARALLEL_UPLOADS
     for _ in range(20):
         now[0] += 5

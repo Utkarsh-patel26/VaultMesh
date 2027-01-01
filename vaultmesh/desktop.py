@@ -10,6 +10,9 @@ from pathlib import Path
 from .runtime import Runtime
 
 ICON = Path(__file__).parent / "web" / "icon.png"
+OPENING = """<!doctype html><meta charset=utf-8><style>html{background:#18222c}body{margin:0;height:100vh;display:grid;place-items:center}
+i{width:180px;height:3px;border-radius:2px;background:linear-gradient(90deg,#26343f 30%,#f0b43c 50%,#26343f 70%) 100%/300%;animation:a 1.2s linear infinite}
+@keyframes a{to{background-position:0}}@media(prefers-reduced-motion:reduce){i{animation:none}}</style><i></i>"""
 
 
 def available() -> bool:
@@ -57,7 +60,7 @@ def _qt_tray(rt: Runtime, show, quit_) -> None:
     app = QApplication.instance()
     app.vaultmesh_menu, app.vaultmesh_tray = menu, tray = QMenu(), QSystemTrayIcon(QIcon(str(ICON)), app)  # kept alive
     menu.addAction("Open VaultMesh", show)
-    menu.addAction("Open drive", lambda: rt.engine.drive.mounted and rt.engine.drive.open_in_files())
+    menu.addAction("Open drive", lambda: rt.up and rt.engine.drive.mounted and rt.engine.drive.open_in_files())
     menu.addAction("Quit", quit_)
     tray.setContextMenu(menu)
     tray.activated.connect(lambda why: why == QSystemTrayIcon.ActivationReason.Trigger and show())
@@ -79,12 +82,19 @@ def _tray(rt: Runtime, window, show, quit_):
         from PIL import Image
         tray = pystray.Icon("vaultmesh", Image.open(ICON), "VaultMesh", pystray.Menu(
             pystray.MenuItem("Open VaultMesh", show, default=True),
-            pystray.MenuItem("Open drive", lambda: rt.engine.drive.open_in_files(), enabled=lambda _: bool(rt.engine.drive.mounted)),
+            pystray.MenuItem("Open drive", lambda: rt.engine.drive.open_in_files(), enabled=lambda _: bool(rt.up and rt.engine.drive.mounted)),
             pystray.MenuItem("Quit", quit_)))
         tray.run_detached()
         return tray
     except Exception as e:  # noqa: BLE001 - each desktop fails in its own way, and the app works without a tray
         return _no_tray(rt, type(e).__name__)
+
+
+def load() -> None:
+    """What the window needs, before the engine competes for the processor."""
+    import webview  # noqa: F401
+    if sys.platform == "win32":
+        import webview.platforms.winforms  # noqa: F401
 
 
 def run(rt: Runtime, hidden: bool) -> None:
@@ -97,7 +107,8 @@ def run(rt: Runtime, hidden: bool) -> None:
 
     def open_window(hidden: bool = False):
         nonlocal window
-        window = webview.create_window("VaultMesh", rt.server.url, width=1240, height=800, min_size=(760, 520),
+        where = {"url": rt.server.url} if rt.up else {"html": OPENING}
+        window = webview.create_window("VaultMesh", **where, width=1240, height=800, min_size=(760, 520),
                                        hidden=hidden, background_color="#18222c")
         mine = window
         window.events.closing += lambda: closing(mine)
@@ -139,6 +150,9 @@ def run(rt: Runtime, hidden: bool) -> None:
         threading.Thread(target=leave, daemon=True).start()  # may be called from the engine's own loop
 
     def leave():
+        if not rt.up:
+            quitting.set()
+            return window.destroy()
         going = sum(t.kind == "up" and t.state == "active" for t in list(rt.engine.transfers.values()))
         if waiting := max(going, rt.engine.drive.unsaved()):
             show()
@@ -160,11 +174,21 @@ def run(rt: Runtime, hidden: bool) -> None:
         return got[0] if got else None
 
     open_window(hidden)
-    rt.server.on_show, rt.server.on_quit, rt.server.on_pick_folder = show, quit_, pick
+
+    def enter():
+        """The files, as soon as the engine is there."""
+        try:
+            rt.wait()
+        except BaseException:  # noqa: BLE001 - main() reports it once the window is gone
+            quitting.set()
+            return window.destroy()
+        rt.server.on_show, rt.server.on_quit, rt.server.on_pick_folder = show, quit_, pick
+        if not quitting.is_set():
+            window.load_url(rt.server.url)
     tray = _tray(rt, window, show, quit_)
     try:
         # GTK would be tried first, but Qt is what this app installs.
-        webview.start(gui="qt" if sys.platform.startswith("linux") else None)
+        webview.start(enter, gui="qt" if sys.platform.startswith("linux") else None)
     finally:
         if tray:
             tray.stop()

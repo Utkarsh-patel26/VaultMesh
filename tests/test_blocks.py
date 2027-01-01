@@ -219,3 +219,16 @@ async def test_damage_is_found(boat):
     raw[5_000_000] ^= 1
     f.write_bytes(raw)
     assert (await e.verify(["/"]))["damaged"] == ["/x.bin"]
+
+
+def test_a_film_does_not_push_small_files_out_of_memory(tmp_path, monkeypatch):
+    from vaultmesh import cargo as C
+    cache = C.BlockCache(tmp_path / "c", 0)
+    cache.add(("h", 1, 0), b"picture", on_disk=True)
+    for i in range(300):
+        cache.add(("h", 2, i), bytes(1 << 20), on_disk=False)
+    assert cache.get(("h", 1, 0)) == b"picture" and sum(map(len, cache._mem.values())) <= C.MEMORY
+    monkeypatch.setattr(C, "FORGET", -1)
+    cache.forget()
+    assert cache.get(("h", 1, 0)) is None and not cache._mem and cache._held == {False: 0, True: 0}
+    assert not (tmp_path / "c").exists()  # nothing on the disk unless the owner allows it

@@ -6,7 +6,7 @@ import sys
 import time
 
 import pytest
-from conftest import read, stream
+from conftest import read, stream, until
 
 from vaultmesh import holes
 from vaultmesh.mount import Files, Window
@@ -148,6 +148,7 @@ async def test_a_window_on_one_folder(boat):
         w.unlink("/a.txt")
         assert not hasattr(w, "getxattr") and w.use_ns
     await asyncio.to_thread(use)
+    await until(lambda: not e.outbox.waiting() and not files.drafts)
     assert sorted(x.name for x in e.manifest.children(e.manifest.need("/Films").id)) == ["c.txt", "sub"]
     await e.receive("/other.txt", stream(b"1"), 1)
     with pytest.raises(OSError):

@@ -54,6 +54,7 @@ from .library import Library
 from .manifest import Manifest, Node, NotFound, WrongKind, content, ref, safe_name, split
 from .notices import Notices
 from .offline import Offline
+from .outbox import Outbox
 from .reader import StoredFile
 from .session import screen_locked
 from .sync import EVERY as SYNC_EVERY
@@ -120,6 +121,7 @@ class Engine:
         self.cargo: Cargo | None = None
         self.harbor = Harbor(self.manifest, self)
         self.drive = Drive(self)
+        self.outbox = Outbox(self)
         self.offline_files = Offline(self, self.config.cache_root / "offline")
         self.history = History(self)
         self.library = Library(self)
@@ -139,6 +141,7 @@ class Engine:
         self._screen_seen = 0.0
         self.status = "signed-out"   # signed-out | connecting | qr | code | password | ready
         self.offline = False
+        self._joining: asyncio.Future | None = None  # the files are shown already, the connection is still being made
         self.user: dict | None = None
         self.qr: dict | None = None
         self.locked = False
@@ -225,7 +228,7 @@ class Engine:
         c = self.config
         return {
             "providers": providers.names(self.config.root) if self.status == "signed-out" else [], "provider": (c["provider"] or {}).get("name"),
-            "status": self.status, "offline": self.offline, "demo": self.demo, "user": self.user, "qr": self.qr,
+            "status": self.status, "offline": self.offline and not self._joining, "demo": self.demo, "user": self.user, "qr": self.qr,
             "revision": self.revision, "has_key": bool(c["api_id"] and c["api_hash"]), "stats": self.manifest.stats(),
             "drive": self.drive.view(),
             "transfers": [t.view() for t in self.transfers.values()] + self.drive.queue_view(),
@@ -304,6 +307,8 @@ class Engine:
     async def _resume(self) -> None:
         self.status = "connecting"
         self.emit()
+        if await self._resume_at_once():
+            return
         delay = 3
         while True:
             carrier = self._client(self.config["session"])
@@ -335,6 +340,66 @@ class Engine:
                 await carrier.close()
                 self.carrier, self.status = None, "signed-out"
                 raise
+
+    async def _resume_at_once(self) -> bool:
+        """Show the files and the drive from the list kept here, and connect meanwhile. Whatever needs Telegram waits for that."""
+        who = self.manifest.local("user")
+        if not self.config["hold"] or not who or who["id"] != self.config["account"]:
+            return False
+        carrier = await asyncio.to_thread(self._client, self.config["session"])  # loading Telethon takes a second
+        if not hasattr(carrier, "opening"):
+            return False
+        loop = asyncio.get_running_loop()
+        carrier.assume_hold(self.config["hold"])
+        carrier.opening, self._joining = loop.create_future(), loop.create_future()
+        carrier.opening.add_done_callback(lambda f: f.cancelled() or f.exception())
+        self.offline, self.user, self.carrier = True, who, carrier
+        try:
+            await self._aboard()
+            try:
+                async with asyncio.timeout(40):
+                    await carrier.connect()
+                    me = await carrier.me()
+            except (TimeoutError, OSError):
+                self._open(carrier, ConnectionError(NO_INTERNET))
+                self.log("No internet connection. Your files are listed, and those kept on this computer open.")
+                self._due["pull"] = time.monotonic() + RETRY_OFFLINE  # it reconnects by itself
+                return True
+            if me is None:
+                self._open(carrier, ConnectionError(NO_INTERNET))
+                raise SignedOut("Telegram ended this session. Sign in again.")
+            self.user = me
+            self._open(carrier)
+            try:
+                async with self._chores_lock:
+                    self.config.update(hold=await carrier.open_hold(self.config["hold"]))
+                    self.manifest.set_local("user", me)
+                    await self.pull()
+                self.offline = False
+                self.log(f"Signed in as {me['name']}.")
+            except SignedOut:
+                raise
+            except (OSError, ValueError) as e:
+                self.sync_error = str(e)
+                self.fail("Could not read the saved file list", e)
+                self._due["pull"] = time.monotonic() + RETRY_OFFLINE
+            return True
+        finally:
+            self._open(carrier, ConnectionError(NO_INTERNET))
+            joined, self._joining = self._joining, None
+            if joined and not joined.done():
+                joined.set_result(None)
+            self.emit()
+
+    @staticmethod
+    def _open(carrier, error: BaseException | None = None) -> None:
+        gate, carrier.opening = carrier.opening, None
+        if gate and not gate.done():
+            gate.set_exception(error) if error else gate.set_result(None)
+
+    async def _joined(self) -> None:
+        if self._joining:
+            await asyncio.shield(self._joining)
 
     async def _dropped(self, why: str) -> None:
         self.log(why, error=True)
@@ -449,7 +514,7 @@ class Engine:
         self._reindex()
         self.cargo.offline = self.offline_files
         self.cargo.neighbours = lambda part, i: self.lan.block(part, i) if self.lan.peers else _nothing()
-        self.cargo.reachable = lambda chat, msg: self.fleet.readable(chat, msg) if self.fleet else not self.offline
+        self.cargo.reachable = lambda chat, msg: self.fleet.readable(chat, msg) if self.fleet else not self.offline or self._joining is not None
         self._set_limits()
         self._check_lock()
         try:
@@ -460,13 +525,15 @@ class Engine:
             self.fail("Could not read the saved file list", e)
         if not self.locked and not self.sync_error:
             self.manifest.enlist()
+        self.outbox.open()
         self.status = "ready"
-        self.log("No internet connection. Your files are listed, and those kept on this computer open." if self.offline
-                 else f"Signed in as {self.user['name']}.")
+        if not self._joining:
+            self.log("No internet connection. Your files are listed, and those kept on this computer open." if self.offline
+                     else f"Signed in as {self.user['name']}.")
         now = time.monotonic()
         self._due = {"pull": now + PULL_EVERY, "tend": now + 10, "check": now + 300, "sweep": now + 60, "push": now + 2,
                      "scrub": now + 600, "lists": now + 120, "keep": now + 20, "lock": now + WATCH_LOCK,
-                     "reseal": now + 60, "sort": now + SORT_EVERY, "read": now + 20, "power": now + 3, "day": now + 60, "fleet": now + 8, "sync": now + 12, "lan": now + 6, "update": now + 90, "icons": now + 4, "resume": now + 5}
+                     "reseal": now + 60, "sort": now + SORT_EVERY, "read": now + 20, "power": now + 3, "day": now + 60, "fleet": now + 8, "sync": now + 12, "lan": now + 6, "update": now + 90, "icons": now + 4, "resume": now + 5, "outbox": now + 3}
         if self.offline:
             self._due["pull"] = now + RETRY_OFFLINE
         self.touched = time.monotonic()
@@ -503,6 +570,8 @@ class Engine:
                 self.cargo.index.add(f["parts"])
 
     async def sign_out(self) -> None:
+        if waiting := self.outbox.waiting():
+            raise ValueError(f"{waiting} file(s) are still waiting to upload. Try again when they finish.")
         if self.status == "ready" and self.manifest.local("dirty") and not self.locked:
             await self.exchange()  # raises if the file list cannot be saved, before anything is erased
         await self._stop_work(close=False)
@@ -522,6 +591,8 @@ class Engine:
         self.log("Signed out. Your files stay on Telegram.")
 
     async def _stop_work(self, close: bool = True, force: bool = False) -> None:
+        if force:
+            self.outbox.stop()
         await self.drive.unmount(force)  # may refuse, so it goes first
         for i in list(self.drive.extra):
             await self.drive.hide(i, force)
@@ -540,6 +611,7 @@ class Engine:
         if self.status == "stopped":
             return
         await self.icons.stop()
+        self.outbox.stop()
         await self.drive.unmount(force=True)  # queued copies stay in the write cache and resume next time
         for i in list(self.drive.extra):
             await self.drive.hide(i, force=True)
@@ -865,6 +937,7 @@ class Engine:
     async def rebuild(self, only_look: bool = False) -> dict:
         """Put the list together again from the messages themselves. Only adds files; existing ones stay as they are."""
         self._check_writable()
+        await self._joined()
         if self.offline:
             raise OSError(NO_INTERNET)
         masters = [m for m in [self._master(), *(self._key(o["id"]) for o in (self._vault() or {}).get("old", [])), *self.keys.open.values()] if m]
@@ -961,8 +1034,9 @@ class Engine:
                 "sync": (self.syncs.tend, SYNC_EVERY, "Could not sync a folder"),
                 "icons": (self.icons.tend, 2, "Could not mark icons in File Explorer"),
                 "update": (self.updates.tend, 86400, "Could not look for a new version"),
+                "outbox": (self.outbox.tend, 20, "Could not send files that were left"),
                 "lock": (self._watch_lock, WATCH_LOCK, "Could not lock the vault")}
-        apart = {"read", "power", "keep", "lock", "lists", "reseal", "fleet", "sync", "lan", "update", "icons"}  # may take long, or must not wait for something that does
+        apart = {"read", "outbox", "power", "keep", "lock", "lists", "reseal", "fleet", "sync", "lan", "update", "icons"}  # may take long, or must not wait for something that does
         while True:
             await asyncio.sleep(1)
             now = time.monotonic()
@@ -996,6 +1070,7 @@ class Engine:
                     self.fail(what, e)
                     self._due[name] = time.monotonic() + max(every, 60)
             self.notices.tick()
+            self.cache.forget()
             self.backups.watch()
             await self.backups.notice_sticks()
             if self.backups.due() and self.in_hours() and not (self.offline or self._needs_attention() or self.config["read_only"]):
@@ -1109,6 +1184,7 @@ class Engine:
                       level: int = 0, background: bool = False):
         """Store a file at `path`. It appears on the drive only once Telegram has all of it."""
         self._check_writable()
+        await self._joined()
         if self.offline and total != 0 and not (self.fleet and self.fleet.place(path, total) != "hold"):
             raise OSError(NO_INTERNET)
         self.touched = time.monotonic()
@@ -1181,8 +1257,8 @@ class Engine:
         return node
 
     @asynccontextmanager
-    async def together(self, files: list[tuple[str, str, int, float]]):
-        """Many small files, (path, where it is, size, mtime), go out in shared messages first. Inside the block they are stored
+    async def together(self, files: list[tuple[str, str | bytes, int, float]]):
+        """Many small files, (path, contents or where they are, size, mtime), go out in shared messages first. Inside the block they are stored
         the ordinary way, which finds their contents and sends nothing. A message for each would take a second or more."""
         groups: dict[tuple, list] = {}
         small = [f for f in files if 0 < f[2] < chunks.LEAST]
@@ -1199,6 +1275,8 @@ class Engine:
         known = set()
 
         def contents(full: str, size: int) -> bytes | None:
+            if isinstance(full, bytes):
+                return full
             try:
                 with open(full, "rb") as f:
                     data = f.read(size + 1)

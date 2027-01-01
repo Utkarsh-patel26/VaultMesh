@@ -186,3 +186,24 @@ async def test_waits_for_free_accounts_do_not_lose_the_file(tg):
     m = await tg.put("hold", "a.bin", "", len(data), stream(data))
     assert tg.client.msgs[m.id if hasattr(m, "id") else m].data == data
     assert tg.width < T.PARALLEL_UPLOADS and tg._blocked_until == 0.0  # slower, and nothing else has to stand still
+
+
+async def test_calls_wait_for_the_connection(tg):
+    import asyncio
+    tg.opening = asyncio.get_running_loop().create_future()
+    going = asyncio.create_task(tg.put("hold", "a", "", 1, stream(b"x")))
+    for _ in range(5):
+        await asyncio.wait([going], timeout=0.01)
+    assert not going.done() and not tg.client.requests
+    gate, tg.opening = tg.opening, None
+    gate.set_result(None)
+    await going
+
+
+def test_a_slow_line_gets_few_pieces_and_a_fast_one_many(tg):
+    for _ in range(40):
+        tg._pace(0.2)
+    assert tg.width == T.PARALLEL_UPLOADS
+    for _ in range(60):
+        tg._pace(9)
+    assert tg.width == T.LEAST_WIDTH

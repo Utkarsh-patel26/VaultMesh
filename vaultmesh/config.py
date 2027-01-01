@@ -35,6 +35,14 @@ def home() -> Path:
     return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "vaultmesh"
 
 
+def peek(root: Path, name: str):
+    """One setting, without opening the settings for real: nothing is created or repaired."""
+    try:
+        return json.loads((root / "config.json").read_text("utf-8")).get(name, DEFAULTS[name])
+    except (OSError, ValueError, AttributeError):
+        return DEFAULTS[name]
+
+
 class Config:
     def __init__(self, root: Path):
         self.root = root

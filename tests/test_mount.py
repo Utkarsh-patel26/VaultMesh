@@ -20,6 +20,13 @@ async def files(boat):
     return Files(e, asyncio.get_running_loop())
 
 
+async def sent(files):
+    """Everything that waited in the outbox has arrived or was given up."""
+    async with asyncio.timeout(20):
+        while files.e.outbox.items or any(d.posted for d in files.drafts.values()):
+            await asyncio.sleep(0.02)
+
+
 def write(fs, path, data, order=None, declare=False, step=100_000):
     fh = fs.create(path, 0o777)
     if declare:
@@ -50,8 +57,8 @@ async def test_blocks_may_arrive_out_of_order(files, monkeypatch, limit, declare
     def work():
         fh = write(files, "/a.bin", data, swapped, declare)
         assert files.getattr("/a.bin")["st_size"] == len(data)
-        stored = files.call(files.m.find, "/a.bin")
-        assert (stored is not None) == declare  # an announced size is stored before the last write returns
+        stored, safe = files.call(files.m.find, "/a.bin"), list(files.e.outbox.folder.glob("*")) if files.e.outbox.folder.exists() else []
+        assert bool(stored or safe) == declare  # an announced size is stored, or safe on the disk, before the last write returns
         files.release("/a.bin", fh)
         fh = files.open("/A.BIN", os.O_RDONLY)
         assert files.read("/a.bin", MB, 2 * MB, fh) == data[2 * MB:3 * MB]
@@ -59,6 +66,7 @@ async def test_blocks_may_arrive_out_of_order(files, monkeypatch, limit, declare
         assert files.read("/a.bin", MB, 9 * MB, fh) == b""
         files.release("/a.bin", fh)
     await asyncio.to_thread(work)
+    await sent(files)
     assert await read(files.e, "/a.bin") == data
     assert not files.drafts and not files.open_files and not files.e.transfers
 
@@ -75,6 +83,7 @@ async def test_edit_in_place(files, monkeypatch):
         files.truncate("/doc.txt", 12, fh)
         files.release("/doc.txt", fh)
         files.truncate("/doc.txt", 11)
+        asyncio.run_coroutine_threadsafe(sent(files), files.loop).result()
         monkeypatch.setattr(mount, "IN_MEMORY", 5)
         fh = files.open("/doc.txt", os.O_RDWR)
         fails(errno.EACCES, files.write, "/doc.txt", b"x", 0, fh)
@@ -118,7 +127,9 @@ async def test_a_file_in_transit_cannot_be_opened(files, monkeypatch):
     assert files.m.need("/big").size == 3 * MB
 
 
-async def test_a_failed_upload_is_reported_or_kept(files):
+async def test_a_failed_upload_is_reported_or_kept(files, monkeypatch):
+    monkeypatch.setattr("vaultmesh.outbox.AGAIN", (0, 0))
+    monkeypatch.setattr("vaultmesh.outbox.LARGEST", 7)
     async def broken(*a, **k):
         raise OSError("down")
     files.e.carrier.put = broken
@@ -128,7 +139,8 @@ async def test_a_failed_upload_is_reported_or_kept(files):
         fh = write(files, "/saved.txt", b"typed")
         files.release("/saved.txt", fh)
     await asyncio.to_thread(work)
-    await asyncio.sleep(0)
+    await sent(files)
+    await asyncio.sleep(0.05)
     kept = list((files.e.config.root / "unsent").iterdir())
     assert len(kept) == 1 and kept[0].read_bytes() == b"typed"
     assert [a["path"] for a in files.e.manifest.local("alerts")] == ["/saved.txt"] and not files.m.files()
@@ -230,6 +242,7 @@ async def test_a_large_file_that_was_stored_cannot_grow(files, monkeypatch):
 
 async def test_outside_windows_closing_reports_a_failed_upload(files, monkeypatch):
     monkeypatch.setattr("vaultmesh.mount.WINDOWS", False)
+    monkeypatch.setattr("vaultmesh.outbox.LARGEST", 0)  # larger files than those the outbox takes
 
     async def broken(*a, **k):
         raise OSError("down")
@@ -321,6 +334,7 @@ async def test_any_order_of_writes_gives_the_same_file(files, monkeypatch, seed)
             at += max(len(d), 1)
         files.release("/x", fh)
     await asyncio.to_thread(work)
+    await sent(files)
     files.e.cache.clear()
     assert await read(files.e, "/x") == model
     assert not files.e.transfers and not files.drafts

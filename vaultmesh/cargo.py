@@ -20,7 +20,9 @@ from .sealing import BLOCK, PAYLOAD, Opener, Sealer, Tampered, b64, key_id, unb6
 
 PART = int(os.environ.get("VAULTMESH_PART_MB", 1900)) * 1024 * 1024
 READ_AHEAD = 5
-MEMORY_BLOCKS = 64
+MEMORY = 48 << 20            # for blocks of films and other large files as they stream by
+MEMORY_ENDS = 64 << 20       # for small files, pictures, and the ends of large ones, which a film must not push out
+FORGET = 600                 # seconds after which unused blocks leave the memory again
 GROWN = 4                    # expanded blocks kept in memory
 EVEN_FROM = 2 << 30          # such files are replaced rather than edited, and small blocks would make long lists
 EVEN_KINDS = set("mp4 mkv avi mov wmv flv webm m4v 3gp ts m2ts mpg mpeg vob mp3 flac aac ogg opus m4a wma jpg jpeg png gif "
@@ -76,13 +78,16 @@ class Intake:
 
 
 class BlockCache:
-    """All recent blocks in memory; the first and last block of files on disk, where Explorer looks for
+    """Recent blocks in memory, for a while; the first and last block of files on disk, where Explorer looks for
     icons, thumbnails and video indexes. Sealed blocks are cached sealed."""
 
     def __init__(self, root: Path, limit: int, key: bytes | None = None):
         self._box = AESGCM(key) if key else None
         self.root, self.limit = root, limit
         self._mem: OrderedDict[tuple, bytes] = OrderedDict()
+        self._ends: OrderedDict[tuple, bytes] = OrderedDict()
+        self._used: dict[tuple, float] = {}
+        self._held = {False: 0, True: 0}
         self._disk: OrderedDict[str, int] = OrderedDict()
         self.bytes = 0
         if root.exists():
@@ -96,12 +101,14 @@ class BlockCache:
         return hashlib.sha1(":".join(map(str, key)).encode()).hexdigest()
 
     def has(self, key: tuple) -> bool:
-        return key in self._mem or self._name(key) in self._disk
+        return key in self._mem or key in self._ends or self._name(key) in self._disk
 
     def get(self, key: tuple) -> bytes | None:
-        if key in self._mem:
-            self._mem.move_to_end(key)
-            return self._mem[key]
+        for store in (self._ends, self._mem):
+            if key in store:
+                store.move_to_end(key)
+                self._used[key] = time.monotonic()
+                return store[key]
         name = self._name(key)
         if name in self._disk:
             try:
@@ -112,17 +119,30 @@ class BlockCache:
                 self.bytes -= self._disk.pop(name)
                 return None
             self._disk.move_to_end(name)
-            self._keep(key, data)
+            self._keep(key, data, True)
             return data
         return None
 
-    def _keep(self, key: tuple, data: bytes) -> None:
-        self._mem[key] = data
-        while len(self._mem) > MEMORY_BLOCKS:
-            self._mem.popitem(last=False)
+    def _keep(self, key: tuple, data: bytes, end: bool) -> None:
+        store, most = (self._ends, MEMORY_ENDS) if end else (self._mem, MEMORY)
+        self._held[end] += len(data) - len(store.pop(key, b""))
+        store[key] = data
+        self._used[key] = time.monotonic()
+        while self._held[end] > most and len(store) > 1:
+            old, gone = store.popitem(last=False)
+            self._held[end] -= len(gone)
+            self._used.pop(old, None)
+
+    def forget(self) -> None:
+        """Give memory back that nobody has asked for in a while."""
+        late = time.monotonic() - FORGET
+        for key in [k for k, t in self._used.items() if t < late]:
+            del self._used[key]
+            self._held[False] -= len(self._mem.pop(key, b""))
+            self._held[True] -= len(self._ends.pop(key, b""))
 
     def add(self, key: tuple, data: bytes, on_disk: bool) -> None:
-        self._keep(key, data)
+        self._keep(key, data, on_disk)
         name = self._name(key)
         if not on_disk or not self.limit or name in self._disk:
             return
@@ -149,6 +169,9 @@ class BlockCache:
 
     def clear(self) -> None:
         self._mem.clear()
+        self._ends.clear()
+        self._used.clear()
+        self._held = {False: 0, True: 0}
         keep, self.limit = self.limit, 0
         self.shrink()
         self.limit = keep

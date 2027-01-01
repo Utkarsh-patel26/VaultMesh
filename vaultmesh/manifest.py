@@ -156,6 +156,7 @@ class Manifest:
         self.on_change = lambda: None
         self.lookup = None  # library.py: tags and contents, for search
         self._stats: dict | None = None
+        self.version = 0  # changes whenever a node may have
         born = self._now()
         self._root = Node(ROOT, "", "", "d", mtime=born, ctime=born)
 
@@ -176,6 +177,7 @@ class Manifest:
 
     def _write(self, n: Node, stamp: str | None = None) -> Node:
         n.stamp = stamp or self.clock.tick()
+        self.version += 1
         self.db.execute(
             "INSERT OR REPLACE INTO nodes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (n.id, n.parent, n.name, n.kind, n.size, json.dumps(n.parts, separators=(",", ":")),
@@ -187,6 +189,7 @@ class Manifest:
 
     def _touched(self) -> None:
         self._stats = None
+        self.version += 1
         self.on_change()
 
     # ------------------------------------------------------------ lookup
@@ -597,6 +600,7 @@ class Manifest:
 
     def wipe(self) -> None:
         self.db.execute("DELETE FROM nodes; DELETE FROM shared; DELETE FROM local; DELETE FROM opens;")
+        self.version += 1
         self._stats = None
 
     # ------------------------------------------------------------ exchange with other computers
@@ -747,5 +751,6 @@ class _Transaction:
         if self.nested:
             return
         self.m.db.execute("ROLLBACK" if exc else "COMMIT")
+        self.m.version += 1
         if not exc and not self.quiet:
             self.m._touched()
