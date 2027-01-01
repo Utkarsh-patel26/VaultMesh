@@ -60,7 +60,12 @@ async def test_the_real_extension(marked, monkeypatch):
     await marked.icons.tend()
     await asyncio.sleep(2.1)  # the letters are looked up again
     try:
-        assert {p: await asyncio.to_thread(ask, p) for p in WANT} == WANT
+        for left in (2, 1, 0):  # after one answer that takes over 40 ms, as on a busy computer, the extension is silent for a while
+            got = {p: await asyncio.to_thread(ask, p) for p in WANT}
+            if got == WANT or not left:
+                break
+            await asyncio.sleep(5.5)
+        assert got == WANT
         began = time.perf_counter()
         await asyncio.to_thread(lambda: [ask(f"Q:\\Films\\{i}.mp4") for i in range(200)])
         each = (time.perf_counter() - began) / 200

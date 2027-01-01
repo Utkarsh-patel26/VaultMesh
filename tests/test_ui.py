@@ -756,6 +756,7 @@ async def test_a_new_user_is_led_to_the_drive(page, monkeypatch):
     from vaultmesh import drive, tools
     e, asked = page.engine, []
     monkeypatch.setattr(drive, "WINDOWS", True)
+    monkeypatch.setattr(drive, "used_letters", set)  # Linux has none to ask for
     monkeypatch.setattr(tools, "winfsp_installed", lambda: bool(asked))
 
     async def install():
