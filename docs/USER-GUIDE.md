@@ -123,7 +123,11 @@ until Transfers is empty. Queued uploads survive a restart.
 
 The *preview cache on disk* is off by default. Turning it on makes icons and video starts faster.
 
-Closing the window leaves VaultMesh in the tray and the drive mounted. Quit from the tray icon or Settings.
+Closing the window leaves VaultMesh in the tray and the drive mounted. Quit from the tray icon or Settings. The VaultMesh icon on the desktop or in the
+Start menu opens the window again, and starts VaultMesh if it was quit.
+
+After the first sign-in to Telegram, VaultMesh sets itself to start when you sign in to the computer, without a window, and on Windows makes those two
+icons. It does this once: turn off *Start with Windows* or delete the icons, and they stay gone. Portable copies and other data folders do neither.
 
 ### Marks on icons
 
@@ -226,6 +230,7 @@ Imports can repeat at an interval or once a day.
 ```
 vaultmesh                      open the window
 vaultmesh --hidden             start in the tray
+vaultmesh quit                 end the one that is running
 vaultmesh --browser            use your browser instead of a window
 vaultmesh --demo               try it without an account
 vaultmesh --data FOLDER        use another data folder

@@ -328,7 +328,12 @@ async def test_a_replaced_reload_still_waits_for_the_list(page):
 
     async def hold(route):
         held.append(route)
-        await asyncio.sleep(0.2 if len(held) == 1 else 0.8)
+        if len(held) == 1:  # the first answer comes back only after another reload has overtaken it
+            page.engine.revision += 1
+            page.engine.emit()
+            await until(lambda: len(held) > 1)
+        else:
+            await asyncio.sleep(0.8)
         await route.continue_()
     await page.route("**/api/list?path=%2F", hold)
     await page.click(".item >> text=notes.md")

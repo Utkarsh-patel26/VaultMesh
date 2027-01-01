@@ -145,3 +145,16 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with: { name: window, path: window.png, if-no-files-found: ignore, retention-days: 3 }
+
+  mac-app:  # the app for people without the sources; only a Mac can build it
+    if: inputs.mac
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen --all-extras --no-dev --python 3.13 && uv pip install "pyinstaller>=6,<7"
+      - run: .venv/bin/python scripts/package.py out --keep keep
+      - run: keep/VaultMesh/VaultMesh --version
+      - uses: actions/upload-artifact@v4
+        with: { name: mac-app, path: out/VaultMesh-Mac.dmg, retention-days: 7 }

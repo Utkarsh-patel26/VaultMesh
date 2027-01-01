@@ -4,6 +4,9 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 dist/
+/VaultMesh-Setup.exe
+/VaultMesh-Linux.deb
+/VaultMesh-Mac.dmg
 build/
 *.egg-info/
 # never commit account material or local data

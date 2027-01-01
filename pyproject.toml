@@ -5,8 +5,8 @@ description = "A drive letter, a file browser and an encrypted vault, stowed abo
 readme = "README.md"
 requires-python = ">=3.12"
 authors = [{ name = "Utkarsh Patel" }]
-license = { file = "LICENSE" }
-classifiers = ["Private :: Do Not Upload"]
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
 dependencies = [
   "telethon>=1.40,<2",
   "cryptg>=0.5",

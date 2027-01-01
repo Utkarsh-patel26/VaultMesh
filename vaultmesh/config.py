@@ -13,7 +13,7 @@ DEFAULTS = {
     "api_id": None, "api_hash": None, "session": None, "master_key": None, "disk_key": None,
     "device": None, "account": None, "hold": None,
     "seal_uploads": False, "folder_channels": False,
-    "letter": "S", "label": "Personal Storage", "mount_dir": None, "auto_mount": True, "driver_asked": False,
+    "letter": "S", "label": "Personal Storage", "mount_dir": None, "auto_mount": True, "driver_asked": False, "settled_in": False,
     "write_mode": "direct", "write_cache_gb": 10, "read_cache_mb": 0, "cache_dir": None,
     "trash_days": 7, "import_auto": True, "import_mode": "interval", "import_minutes": 30, "import_time": "03:00",
     "start_hidden": False, "theme": "harbor", "privacy": False, "read_only": False,

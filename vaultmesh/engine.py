@@ -6,8 +6,10 @@ import gzip
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
+import sys
 import threading
 import time
 import traceback
@@ -23,6 +25,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from . import (
+    autostart,
     chunks,
     foresight,
     frames,
@@ -42,6 +45,7 @@ from .carrier import MARK, SNAPSHOT, Gone, SignedOut
 from .carrier.local import LocalCarrier
 from .caster import Caster
 from .config import Config
+from .config import home as usual_home
 from .database import Unreadable
 from .drive import Drive
 from .fleet import Fleet
@@ -115,6 +119,7 @@ class Engine:
     def __init__(self, root: Path, demo: bool = False):
         self.config = Config(root)
         self.demo = demo
+        self.windowed = False  # started as the app with its window
         self.manifest = self._open_list()
         self.manifest.on_change = self._changed
         self.cache = BlockCache(self.config.cache_root / "blocks", self.config["read_cache_mb"] << 20, self._disk_key())
@@ -543,8 +548,20 @@ class Engine:
         self._chores = asyncio.create_task(self._run_chores())
         if self.config["auto_mount"] and not self.demo:
             self.spawn(self.drive.set_up(), "Could not mount the drive")
+        if self.windowed and not self.demo and not self.config["settled_in"] and self.config.root == usual_home() and "VAULTMESH_HOME" not in os.environ:
+            self.spawn(self.settle_in(), "Could not set up starting by itself")
         if self.config["auto_mount"] and self.config["drives"] and not self.demo:
             self.spawn(self.drive.show_all(), "Could not mount every drive")
+
+    async def settle_in(self) -> None:
+        """Once, after the first sign-in: the drive is there after every restart, and there is an icon to open the window.
+        Whoever switches it off or deletes the icons is not overruled later. Portable copies and other data folders leave no traces."""
+        self.config.update(settled_in=True)
+        autostart.turn(True)
+        self.log("VaultMesh now starts by itself when you sign in to this computer, without a window. Settings, Drive turns that off.")
+        if sys.platform == "win32":
+            await asyncio.to_thread(autostart.add_shortcuts)
+            self.log("To open the window, use the VaultMesh icon on the desktop, in the Start menu or next to the clock.")
 
     @property
     def fleet(self) -> Fleet | None:

@@ -1,3 +1,26 @@
+# Installers
+
+`scripts/package.py` makes one file to give to somebody without the sources. Each system builds its own:
+
+| System | File | Needs |
+|---|---|---|
+| Windows | `VaultMesh-Setup.exe` | Inno Setup 6 (`--inno path/to/ISCC.exe`) |
+| Ubuntu, Debian | `VaultMesh-Linux.deb` | `dpkg-deb` |
+| macOS, Apple silicon | `VaultMesh-Mac.dmg` | `gh workflow run check.yml --ref <branch> -f mac=true`, job `mac-app` |
+
+Use an environment of its own, so nothing from development gets in:
+
+```powershell
+$env:UV_PROJECT_ENVIRONMENT="D:/builds/env"; uv sync --frozen --all-extras --no-dev --no-editable --python 3.13
+uv pip install --python D:/builds/env "pyinstaller>=6,<7"
+D:/builds/env/Scripts/python scripts/package.py . --inno "C:/path/to/ISCC.exe"
+```
+
+The Windows one installs for the current user, without an administrator. Installing over an older version and uninstalling first end the running
+app (`VaultMesh quit`). Uninstalling keeps the settings and everything on Telegram. `VaultMesh.exe` is for the command line; `VaultMesh.exe` is the same
+without a console. None of the files is signed, so Windows and macOS warn at the first start. Everything is under the GPL, version 3, as is PyQt6 in the
+Linux package: publish the source code of exactly the version you give away.
+
 # Portable folder build
 
 Build on the destination OS and architecture with Python 3.13, PyInstaller 6 and the project's runtime and desktop dependencies installed in an external build environment. From a fresh working directory outside the checkout set VAULTMESH_SOURCE to the absolute source root containing vaultmesh. Run

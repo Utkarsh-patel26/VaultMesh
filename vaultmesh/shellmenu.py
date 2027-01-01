@@ -11,6 +11,10 @@ TITLE = "Send to VaultMesh"
 KEY = r"Software\Classes\*\shell\VaultMesh.Send"
 
 
+def _args():
+    return "--send" if getattr(sys, "frozen", False) else "-I -m vaultmesh.shellmenu"
+
+
 def _registry(remove, registry):
     if registry is None:
         import winreg as registry
@@ -20,13 +24,13 @@ def _registry(remove, registry):
             with suppress(FileNotFoundError):
                 registry.DeleteKey(root, path)
     else:
-        command = f'"{sys.executable}" -I -m vaultmesh.shellmenu "%1"'
+        command = f'"{sys.executable}" {_args()} "%1"'
         registry.SetValue(root, KEY, registry.REG_SZ, TITLE)
         registry.SetValue(root, KEY + r"\command", registry.REG_SZ, command)
 
 
 def _entries(base):
-    args = "-I -m vaultmesh.shellmenu"
+    args = _args()
     yield base / "nautilus/scripts" / TITLE, f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {args} "$@"\n'
     program = sys.executable.replace("%", "%%").replace('"', '\\\\"')
     yield base / "kio/servicemenus/vaultmesh-send.desktop", f"""[Desktop Entry]
@@ -68,7 +72,8 @@ def send(paths):
         source = Path(name).absolute()
         if not source.is_file():
             raise ValueError("Select files only")
-        subprocess.run([sys.executable, "-I", "-m", "vaultmesh", "put", str(source), "/" + source.name],
+        module = [] if getattr(sys, "frozen", False) else ["-I", "-m", "vaultmesh"]
+        subprocess.run([sys.executable, *module, "put", str(source), "/" + source.name],
                        check=True)
 
 

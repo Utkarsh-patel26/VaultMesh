@@ -14,6 +14,11 @@ def configure(executable, environ):
 
 
 if __name__ == "__main__":
+    if sys.platform.startswith("linux"):  # programs started from here, such as the file manager, must not load our libraries
+        was = os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
+        os.environ.pop("LD_LIBRARY_PATH", None)
+        if was:
+            os.environ["LD_LIBRARY_PATH"] = was
     configure(sys.executable, os.environ)
     here = Path(sys.executable).resolve().parent
     if here.parent.name == "versions" and (here.parent / ".change.json").exists() and sys.argv[1:2] != ["--change"]:

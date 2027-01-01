@@ -3,7 +3,10 @@
 import asyncio
 import http.client
 import json
+import os
+import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -18,6 +21,7 @@ class Runtime:
     def __init__(self, root: Path, demo: bool = False, port: int = 0):
         self.root, self.demo, self.want_port = root, demo, port
         self.loop = asyncio.new_event_loop()
+        self.windowed = False  # the app with its window, not a server
         self.asked = False  # the owner quit it, not the system
         self._thread = threading.Thread(target=self._run, name="vaultmesh", daemon=True)
         self.engine: Engine | None = None
@@ -51,9 +55,10 @@ class Runtime:
         from .engine import Engine  # most of the time a start takes goes into loading these
         from .server import Server
         self.engine = Engine(self.root, self.demo)
+        self.engine.windowed = self.windowed
         self.server = Server(self.engine)
         await self.server.start(self.want_port or self.engine.config["api_port"])
-        self._note().write_text(json.dumps({"port": self.server.port, "ticket": self.server.ticket}), "utf-8")
+        self._note().write_text(json.dumps({"port": self.server.port, "ticket": self.server.ticket, "pid": os.getpid()}), "utf-8")
         await self.engine.start()
 
     async def _stop(self) -> None:
@@ -72,6 +77,39 @@ class Runtime:
 
     def _note(self) -> Path:
         return self.root / "running.json"
+
+
+def ended(pid: int, seconds: float) -> bool:
+    """Wait for a program to be gone altogether: only then are its files free."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes, kernel.CloseHandle.argtypes = [wintypes.HANDLE, wintypes.DWORD], [wintypes.HANDLE]
+        if not (handle := kernel.OpenProcess(0x100000, False, pid)):  # SYNCHRONIZE
+            return True
+        try:
+            return kernel.WaitForSingleObject(handle, int(seconds * 1000)) == 0
+        finally:
+            kernel.CloseHandle(handle)
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def leave(root: Path, seconds: float = 60) -> bool:
+    """End the VaultMesh that uses this data folder, if there is one. Its window asks first when files are still uploading."""
+    try:
+        pid = json.loads((root / "running.json").read_text("utf-8"))["pid"]
+    except (OSError, ValueError, KeyError):
+        return not running(root, "autostart")  # nothing runs, or a version that does not tell its number
+    return not running(root, "quit") or ended(pid, seconds)
 
 
 def send(root: Path, source: Path, path: str) -> dict:

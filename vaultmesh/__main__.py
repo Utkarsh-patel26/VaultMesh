@@ -32,6 +32,7 @@ def parse(argv=None):
     p.add_argument("--port", type=int, default=0, help="fixed port for the local server")
     sub = p.add_subparsers(dest="command")
     sub.add_parser("serve", help="run without a window and print the address")
+    sub.add_parser("quit", help="end the VaultMesh that is running")
     sub.add_parser("setup", help="download rclone")
     sub.add_parser("login", help="sign in to Telegram from this terminal, for computers without a screen")
     c = sub.add_parser("ls", help="list a folder")
@@ -152,6 +153,9 @@ def main(argv=None) -> int:
     if given[:1] == ["--change"]:
         from . import updates
         return updates.helper(given[1:])
+    if given[:1] == ["--send"]:  # the right-click menu of the packaged app
+        from . import shellmenu
+        return shellmenu.send(given[1:]) or 0
     args = parse(argv)
     if args.demo and args.data == config.home():
         args.data = args.data.with_name(args.data.name + "-demo")
@@ -162,7 +166,12 @@ def main(argv=None) -> int:
             print(tools.fuse_help() or "WinFsp is still needed for the drive letter: winget install WinFsp.WinFsp")
         return 0
 
-    from .runtime import Runtime, running, send
+    from .runtime import Runtime, leave, running, send
+    if args.command == "quit":  # for the installer
+        if leave(args.data):
+            return 0
+        print("VaultMesh is still running.", file=sys.stderr)
+        return 1
     if running(args.data, "show" if not args.command else "autostart"):
         if args.command == "put":
             try:
@@ -189,6 +198,7 @@ def main(argv=None) -> int:
         leave_when_told(rt)
     plain = args.command == "serve" or args.browser or not desktop.available()
     if not plain:
+        rt.windowed = True
         desktop.load()
     rt.begin()
     try:

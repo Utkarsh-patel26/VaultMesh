@@ -7,6 +7,8 @@
 VaultMesh adds a drive to your computer, like C: or D:. Whatever you copy to it is stored in a private channel in your Telegram
 account. You open, copy, rename and delete files as on any other drive. They take no lasting space on your computer.
 
+**Download:** [Windows 10 and 11](https://github.com/Utkarsh-patel26/VaultMesh/releases/latest/download/VaultMesh-Setup.exe) · [Ubuntu 22.04 or newer](https://github.com/Utkarsh-patel26/VaultMesh/releases/latest/download/VaultMesh-Linux.deb) · free and open source
+
 ![The VaultMesh window with a few example files](docs/images/files.png)
 
 > **Keep a second copy of anything you cannot replace.** Telegram is not a backup service, and if you lose your Telegram account you
@@ -31,6 +33,7 @@ account. You open, copy, rename and delete files as on any other drive. They tak
 | **Encrypt** | The vault locks files before they leave your computer. |
 | **Back up by itself** | Choose folders, and new or changed files are copied for you. |
 | **Work offline** | Keep chosen files on this computer, so they open without internet. |
+| **Always there** | Starts by itself with your computer, without a window. The drive is simply there. |
 | **Use several computers** | Sign in with the same Telegram account and see the same files. |
 | **Use your phone** | The Android app shows your files and backs up your camera over your home Wi-Fi, while your computer is on. |
 
@@ -38,17 +41,26 @@ account. You open, copy, rename and delete files as on any other drive. They tak
 
 You need Windows 10 or 11, a Telegram account and about ten minutes.
 
-1. **Get VaultMesh.** On the GitHub page click *Code*, then *Download ZIP*. Right-click the file and choose *Extract All*.
-2. **Start it.** Open the extracted folder and double-click `VaultMesh.cmd`. The first start downloads what it needs, so give it a few minutes.
+1. **Download** [VaultMesh-Setup.exe](https://github.com/Utkarsh-patel26/VaultMesh/releases/latest/download/VaultMesh-Setup.exe).
+2. **Open it** and follow the steps. It needs no administrator. The file is not signed, so Windows may warn about an unknown publisher:
+   choose *More info*, then *Run anyway*.
 3. **Connect Telegram**, as described below.
 4. **Your drive appears by itself.** The first time, Windows asks for permission to install WinFsp, the free driver that makes the drive possible.
    Choose *Yes*. A drive named **Personal Storage** then shows up in File Explorer as **S:**, or another letter if S: is taken. From then on
    it is there whenever VaultMesh runs.
 
+**After a restart you do nothing.** VaultMesh starts by itself when you sign in to Windows, without opening a window, and the drive appears a few
+seconds later. To see the window, use the **VaultMesh** icon on your desktop, in the Start menu or next to the clock. To stop it starting by itself, turn
+off *Start with Windows* in Settings, Drive.
+
 If it says that `winget` is missing, install *App Installer* from the Microsoft Store and start again.
 
 ## Install it on Linux or macOS
 
+**Ubuntu 22.04 or newer:** download [VaultMesh-Linux.deb](https://github.com/Utkarsh-patel26/VaultMesh/releases/latest/download/VaultMesh-Linux.deb), run `sudo apt install ./VaultMesh-Linux.deb` in
+the folder it is in, and open *VaultMesh* from your programs.
+
+**Other Linux systems and macOS** run it from the source code, for now.
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then the driver for the drive:
 
 ```sh
@@ -84,6 +96,19 @@ Not for storage. Small files wait there encrypted for a moment, 64 MB at most. F
 **I closed the window. Is the drive gone?**
 No. VaultMesh keeps running next to the clock. Right-click its icon and choose *Quit* to stop it.
 
+**How do I open it again?**
+Double-click the **VaultMesh** icon on your desktop, or type *VaultMesh* in the Start menu. That works after closing the window and after *Quit*. After *Quit* it
+also brings the drive back.
+
+**How do I update it?**
+Download the newest Setup file and open it. It ends the running app first and keeps your settings. Your files are on Telegram and are not touched.
+
+**How do I remove it?**
+Windows *Settings*, *Apps*, *VaultMesh*, *Uninstall*. Your files stay in your Telegram channel.
+
+**Can the maker of VaultMesh see my files?**
+No. There is no VaultMesh server. The app talks to Telegram with your own account and your own api_id, and the code is here for anyone to check.
+
 **Can I run games from it?**
 Better not. Games read many small pieces all the time, and every piece has to come over the internet.
 
@@ -95,10 +120,27 @@ Open *Trash* in the app and restore it.
 - [User guide](docs/USER-GUIDE.md): every feature, setting and shortcut
 - [Android app](mobile/android/README.md): how to build and connect it
 - [Run it on a server](deploy/README.md): for a home server or Raspberry Pi
-- [All features](docs/FEATURES.md) and their state
 
-For developers: [Architecture](docs/ARCHITECTURE.md), [API](docs/API.md), [Progress](PROGRESS.md) and [AGENTS.md](AGENTS.md).
+## For developers
 
-## Owner
+Run it from the source code with [uv](https://docs.astral.sh/uv/) and Python 3.12 or newer. On Windows, double-clicking `VaultMesh.cmd` does all of this.
 
-Made by Utkarsh Patel. This is private software, all rights reserved. See [LICENSE](LICENSE). VaultMesh is not made or endorsed by Telegram.
+```sh
+git clone https://github.com/Utkarsh-patel26/VaultMesh.git
+cd VaultMesh
+uv sync --all-extras
+uv run vaultmesh --demo               # the real app, without a Telegram account
+uv run vaultmesh setup                # rclone, which some tests need
+uv run python scripts/check.py       # lint and all tests
+```
+
+- [API](docs/API.md): use your files from your own programs
+- [Building the installers](packaging/README.md)
+
+Found a problem or have an idea? [Open an issue](https://github.com/Utkarsh-patel26/VaultMesh/issues). Never post your api_hash, recovery key or sign-in code.
+
+## Licence
+
+Copyright (c) 2026-2027 Utkarsh Patel. VaultMesh is free software under the [GNU General Public License, version 3](LICENSE): you may use, change and share
+it, and versions you share must stay open under the same licence. It comes without any warranty. The libraries it uses keep their own licences.
+VaultMesh is not made or endorsed by Telegram.

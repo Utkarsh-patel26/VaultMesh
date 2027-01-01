@@ -1,4 +1,5 @@
 from vaultmesh import shellmenu
+from vaultmesh.__main__ import main
 
 
 class Registry:
@@ -35,3 +36,13 @@ def test_linux(tmp_path, monkeypatch):
     monkeypatch.setattr(shellmenu.subprocess, "run", lambda args, check: calls.append(args))
     shellmenu.send([file])
     assert calls[0][-3:] == ["put", str(file), "/a b.txt"]
+
+
+def test_the_packaged_app_calls_itself(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(shellmenu.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(shellmenu.subprocess, "run", lambda args, check: calls.append(args))
+    file = tmp_path / "a.txt"
+    file.touch()
+    assert main(["--send", str(file)]) == 0
+    assert calls == [[shellmenu.sys.executable, "put", str(file), "/a.txt"]] and shellmenu._args() == "--send"
