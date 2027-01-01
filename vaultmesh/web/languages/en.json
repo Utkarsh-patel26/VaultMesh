@@ -950,5 +950,11 @@
   "Fetch new versions and install them when I quit": "Fetch new versions and install them when I quit",
   "Looks once a day.": "Looks once a day.",
   "Show marks on icons in File Explorer": "Show marks on icons in File Explorer",
-  "For files kept here, being sent and in conflict. Windows asks for permission, and shows them after you sign in again.": "For files kept here, being sent and in conflict. Windows asks for permission, and shows them after you sign in again."
+  "For files kept here, being sent and in conflict. Windows asks for permission, and shows them after you sign in again.": "For files kept here, being sent and in conflict. Windows asks for permission, and shows them after you sign in again.",
+  "Your drive is almost ready. ": "Your drive is almost ready. ",
+  "Installing the free driver WinFsp. If Windows asks for permission, choose Yes.": "Installing the free driver WinFsp. If Windows asks for permission, choose Yes.",
+  "It needs the free driver WinFsp. Windows will ask for permission.": "It needs the free driver WinFsp. Windows will ask for permission.",
+  "Set up my drive": "Set up my drive",
+  "Your drive is ready": "Your drive is ready",
+  "No drive, thanks": "No drive, thanks"
 }

@@ -92,6 +92,7 @@ class Drive:
         self._lock = asyncio.Lock()
         self.extra: dict[str, Mount] = {}   # drives that show one folder
         self._extra_lock = asyncio.Lock()
+        self._wanted = False                # it should be there, but the driver is missing
 
     @property
     def direct(self) -> bool:
@@ -113,6 +114,34 @@ class Drive:
 
     def ready(self) -> bool:
         return bool(tools.winfsp_installed() and (self.direct or self.port and tools.rclone_path(self.e.config.root)))
+
+    async def set_up(self) -> None:
+        """After signing in the drive appears by itself. Windows asks once whether the driver may be installed."""
+        if self.ready():
+            return await self.mount()
+        self._wanted = True
+        if WINDOWS and not tools.winfsp_installed() and not self.e.config["driver_asked"]:
+            self.e.config.update(driver_asked=True)
+            await self.get_driver()
+
+    async def get_driver(self) -> None:
+        if self.busy:
+            return
+        self.busy = "Installing WinFsp"
+        self.e.emit()
+        try:
+            await tools.install_winfsp()
+            self.e.log("WinFsp is installed.")
+        finally:
+            self.busy = ""
+            self.e.emit()
+        await self.tend()
+
+    async def tend(self) -> None:
+        """Mount as soon as the driver is there, however it got there."""
+        if self._wanted and not self.busy and self.e.config["auto_mount"] and self.ready():
+            self._wanted = False
+            await self.mount()
 
     def queue_view(self) -> list[dict]:
         active = {t.path for t in self.e.transfers.values()}

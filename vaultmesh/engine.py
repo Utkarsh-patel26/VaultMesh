@@ -536,13 +536,13 @@ class Engine:
         now = time.monotonic()
         self._due = {"pull": now + PULL_EVERY, "tend": now + 10, "check": now + 300, "sweep": now + 60, "push": now + 2,
                      "scrub": now + 600, "lists": now + 120, "keep": now + 20, "lock": now + WATCH_LOCK,
-                     "reseal": now + 60, "sort": now + SORT_EVERY, "read": now + 20, "power": now + 3, "day": now + 60, "fleet": now + 8, "sync": now + 12, "lan": now + 6, "update": now + 90, "icons": now + 4, "resume": now + 5, "outbox": now + 3}
+                     "reseal": now + 60, "sort": now + SORT_EVERY, "read": now + 20, "power": now + 3, "day": now + 60, "fleet": now + 8, "sync": now + 12, "lan": now + 6, "update": now + 90, "icons": now + 4, "resume": now + 5, "outbox": now + 3, "drive": now + 5}
         if self.offline:
             self._due["pull"] = now + RETRY_OFFLINE
         self.touched = time.monotonic()
         self._chores = asyncio.create_task(self._run_chores())
-        if self.config["auto_mount"] and not self.demo and self.drive.ready():
-            self.spawn(self.drive.mount(), "Could not mount the drive")
+        if self.config["auto_mount"] and not self.demo:
+            self.spawn(self.drive.set_up(), "Could not mount the drive")
         if self.config["auto_mount"] and self.config["drives"] and not self.demo:
             self.spawn(self.drive.show_all(), "Could not mount every drive")
 
@@ -1037,9 +1037,10 @@ class Engine:
                 "sync": (self.syncs.tend, SYNC_EVERY, "Could not sync a folder"),
                 "icons": (self.icons.tend, 2, "Could not mark icons in File Explorer"),
                 "update": (self.updates.tend, 86400, "Could not look for a new version"),
+                "drive": (self.drive.tend, 5, "Could not mount the drive"),
                 "outbox": (self.outbox.tend, 20, "Could not send files that were left"),
                 "lock": (self._watch_lock, WATCH_LOCK, "Could not lock the vault")}
-        apart = {"read", "outbox", "power", "keep", "lock", "lists", "reseal", "fleet", "sync", "lan", "update", "icons"}  # may take long, or must not wait for something that does
+        apart = {"read", "drive", "outbox", "power", "keep", "lock", "lists", "reseal", "fleet", "sync", "lan", "update", "icons"}  # may take long, or must not wait for something that does
         while True:
             await asyncio.sleep(1)
             now = time.monotonic()

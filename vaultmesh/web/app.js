@@ -124,8 +124,14 @@ function drawBar() {
 }
 
 function drawNotice() {
-  const show = S.status === "ready" && !S.vault.locked;
-  const el = region("notice", [show, S.frozen, S.alerts], () => h("section", { id: "notice" },
+  const show = S.status === "ready" && !S.vault.locked, d = S.drive;
+  const driver = show && !S.demo && S.settings.auto_mount && !d.winfsp;
+  const el = region("notice", [show, S.frozen, S.alerts, driver, d.busy, d.fuse_help], () => h("section", { id: "notice" },
+    driver && h("div.notice", { role: "status" }, h("span", h("b", "Your drive is almost ready. "),
+      !d.windows ? d.fuse_help : d.busy ? "Installing the free driver WinFsp. If Windows asks for permission, choose Yes."
+        : "It needs the free driver WinFsp. Windows will ask for permission."),
+      h("div.row", d.windows && button("Set up my drive", () => act("get-winfsp", {}, "Your drive is ready"), "main", { disabled: !!d.busy }),
+        button("No drive, thanks", () => set({ auto_mount: false }), "plain", { disabled: !!d.busy }))),
     show && S.frozen > 0 && h("div.notice", { role: "alert" }, h("span", h("b", "Changes are on hold. "),
       `${count(S.frozen, "file")} were altered within minutes, the way ransomware does it. Check this computer before you continue. Nothing has been synced or deleted since.`),
       h("div.row", button("Undo those changes", async () => { const o = await act("thaw", { undo: true }); if (o) toast(`${count(o.restored, "file")} put back`); }, "main"),

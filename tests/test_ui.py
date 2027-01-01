@@ -750,3 +750,24 @@ async def test_large_folder_scroll_and_select(page):
     count = await page.evaluate("(2000).toLocaleString()")
     await page.wait_for_selector(f"text={count} items")
     assert await page.locator(".item").count() < 100
+
+
+async def test_a_new_user_is_led_to_the_drive(page, monkeypatch):
+    from vaultmesh import drive, tools
+    e, asked = page.engine, []
+    monkeypatch.setattr(drive, "WINDOWS", True)
+    monkeypatch.setattr(tools, "winfsp_installed", lambda: bool(asked))
+
+    async def install():
+        await asyncio.sleep(1)
+        asked.append(1)
+    monkeypatch.setattr(tools, "install_winfsp", install)
+    e.demo = False
+    e.config.update(auto_mount=True)
+    e.emit()
+    await page.wait_for_selector(".notice >> text=Your drive is almost ready")
+    await shot(page, "first-drive")
+    await page.click("text=Set up my drive")
+    await page.wait_for_selector(".notice >> text=choose Yes")
+    await page.wait_for_selector(".notice", state="detached")
+    e.demo = True

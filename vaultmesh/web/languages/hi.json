@@ -950,5 +950,11 @@
   "Fetch new versions and install them when I quit": "नए संस्करण लाएँ और बंद करने पर लगाएँ",
   "Looks once a day.": "दिन में एक बार देखता है।",
   "Show marks on icons in File Explorer": "File Explorer के आइकन पर निशान दिखाएँ",
-  "For files kept here, being sent and in conflict. Windows asks for permission, and shows them after you sign in again.": "यहाँ रखी, भेजी जा रही और टकराव वाली फ़ाइलों के लिए। Windows अनुमति माँगेगा, और दोबारा साइन इन करने पर निशान दिखेंगे।"
+  "For files kept here, being sent and in conflict. Windows asks for permission, and shows them after you sign in again.": "यहाँ रखी, भेजी जा रही और टकराव वाली फ़ाइलों के लिए। Windows अनुमति माँगेगा, और दोबारा साइन इन करने पर निशान दिखेंगे।",
+  "Your drive is almost ready. ": "आपकी ड्राइव लगभग तैयार है। ",
+  "Installing the free driver WinFsp. If Windows asks for permission, choose Yes.": "मुफ़्त ड्राइवर WinFsp इंस्टॉल हो रहा है। Windows अनुमति माँगे तो Yes चुनें।",
+  "It needs the free driver WinFsp. Windows will ask for permission.": "इसे मुफ़्त ड्राइवर WinFsp चाहिए। Windows अनुमति माँगेगा।",
+  "Set up my drive": "मेरी ड्राइव तैयार करें",
+  "Your drive is ready": "आपकी ड्राइव तैयार है",
+  "No drive, thanks": "ड्राइव नहीं चाहिए"
 }

@@ -850,14 +850,7 @@ class Server:
             report("")
 
     async def act_get_winfsp(self):
-        self.e.drive.busy = "Installing WinFsp"
-        self.e.emit()
-        try:
-            await tools.install_winfsp()
-            self.e.log("WinFsp is installed.")
-        finally:
-            self.e.drive.busy = ""
-            self.e.emit()
+        await self.e.drive.get_driver()
 
     # sync, channels, imports
     async def act_sync(self):

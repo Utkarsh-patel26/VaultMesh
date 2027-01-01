@@ -38,17 +38,14 @@ account. You open, copy, rename and delete files as on any other drive. They tak
 
 You need Windows 10 or 11, a Telegram account and about ten minutes.
 
-1. **Install two free helpers.** Open *PowerShell* from the Start menu and paste these lines, one at a time. Say yes when Windows asks.
+1. **Get VaultMesh.** On the GitHub page click *Code*, then *Download ZIP*. Right-click the file and choose *Extract All*.
+2. **Start it.** Open the extracted folder and double-click `VaultMesh.cmd`. The first start downloads what it needs, so give it a few minutes.
+3. **Connect Telegram**, as described below.
+4. **Your drive appears by itself.** The first time, Windows asks for permission to install WinFsp, the free driver that makes the drive possible.
+   Choose *Yes*. A drive named **Personal Storage** then shows up in File Explorer as **S:**, or another letter if S: is taken. From then on
+   it is there whenever VaultMesh runs.
 
-   ```powershell
-   winget install astral-sh.uv
-   winget install WinFsp.WinFsp
-   ```
-
-   The first runs the app. The second makes the drive letter possible.
-2. **Get VaultMesh.** On the GitHub page click *Code*, then *Download ZIP*. Right-click the file and choose *Extract All*.
-3. **Start it.** Open the extracted folder and double-click `VaultMesh.cmd`. The first start downloads what it needs, so give it a few minutes.
-4. **Connect Telegram**, as described below.
+If it says that `winget` is missing, install *App Installer* from the Microsoft Store and start again.
 
 ## Install it on Linux or macOS
 
@@ -59,8 +56,8 @@ sudo apt install fuse3                                  # Ubuntu and Debian. Fed
 brew install --cask macos-fuse-t/homebrew-cask/fuse-t   # macOS
 ```
 
-Download VaultMesh, open its folder and run `./vaultmesh.sh`. On macOS you can double-click `VaultMesh.command` instead. The drive is a folder called
-`Personal Storage` in your home folder.
+Download VaultMesh, open its folder and run `./vaultmesh.sh`. On macOS you can double-click `VaultMesh.command` instead. After you connect Telegram, the
+drive appears by itself as a folder called `Personal Storage` in your home folder.
 
 ## Connect Telegram, once
 
